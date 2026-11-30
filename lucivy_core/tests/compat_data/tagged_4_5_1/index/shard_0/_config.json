@@ -1,0 +1,1 @@
+{"fields":[{"name":"content","type":"text","stored":null,"indexed":null,"fast":null}],"tokenizer":null,"shards":4,"df_threshold":null,"balance_weight":null,"sfx":null,"sfx_version":null,"shared_dictionary":null,"derived_in_ram":null}
