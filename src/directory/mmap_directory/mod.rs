@@ -369,6 +369,19 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// [`atomic_write`] without `sync_data`: a reader sees the old content or the new one, never a partial file, but a
+/// power loss may lose the write (see `Directory::atomic_write_unsynced`).
+pub(crate) fn atomic_write_unsynced(path: &Path, content: &[u8]) -> io::Result<()> {
+    let parent_path = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Path {:?} does not have parent directory.")
+    })?;
+    let mut tempfile = tempfile::Builder::new().tempfile_in(parent_path)?;
+    tempfile.write_all(content)?;
+    tempfile.flush()?;
+    tempfile.into_temp_path().persist(path)?;
+    Ok(())
+}
+
 impl Directory for MmapDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         debug!("Open Read {path:?}");
@@ -472,6 +485,13 @@ impl Directory for MmapDirectory {
         debug!("Atomic Write {path:?}");
         let full_path = self.resolve_path(path);
         atomic_write(&full_path, content)?;
+        Ok(())
+    }
+
+    fn atomic_write_unsynced(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+        debug!("Atomic Write (unsynced) {path:?}");
+        let full_path = self.resolve_path(path);
+        atomic_write_unsynced(&full_path, content)?;
         Ok(())
     }
 
