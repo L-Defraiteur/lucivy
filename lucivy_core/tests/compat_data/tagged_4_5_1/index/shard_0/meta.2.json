@@ -1,0 +1,66 @@
+{
+  "index_settings": {
+    "docstore_compression": "lz4",
+    "docstore_blocksize": 16384,
+    "sfx_version": 4,
+    "min_lucivy": "4.5.1"
+  },
+  "segments": [
+    {
+      "segment_id": "34f3fd94-e0a6-4e7a-a586-1cb89a9a940c",
+      "max_doc": 2,
+      "deletes": null,
+      "sfx_field_ids": [
+        1
+      ]
+    },
+    {
+      "segment_id": "804a3763-09d6-4444-8db7-77bfdce2a255",
+      "max_doc": 1,
+      "deletes": null,
+      "sfx_field_ids": [
+        1
+      ]
+    }
+  ],
+  "schema": [
+    {
+      "name": "_node_id",
+      "type": "u64",
+      "options": {
+        "indexed": true,
+        "fieldnorms": true,
+        "fast": true,
+        "stored": true
+      }
+    },
+    {
+      "name": "content",
+      "type": "text",
+      "options": {
+        "indexing": {
+          "record": "freq",
+          "fieldnorms": true,
+          "tokenizer": "raw_code"
+        },
+        "stored": true,
+        "fast": false
+      }
+    }
+  ],
+  "opstamp": 4,
+  "payload": "lucivy-generation:2",
+  "sfx_dictionary": {
+    "generations": [
+      1,
+      2
+    ],
+    "next_generation": 3,
+    "next_ids": {
+      "1": 19
+    },
+    "field_ids": [
+      1
+    ]
+  }
+}
