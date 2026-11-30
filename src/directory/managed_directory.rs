@@ -42,9 +42,18 @@ pub struct ManagedDirectory {
     meta_informations: Arc<RwLock<MetaInformation>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MetaInformation {
     managed_paths: HashSet<PathBuf>,
+    /// The `.managed.json` on disk is durable and names `managed_paths` (lucivy 4.5.2): a new file rewrites it
+    /// without `fsync`, and `persist_pending` makes it durable once per commit.
+    persisted: bool,
+}
+
+impl Default for MetaInformation {
+    fn default() -> Self {
+        MetaInformation { managed_paths: HashSet::new(), persisted: true }
+    }
 }
 
 /// Saves the file containing the list of existing files
@@ -78,6 +87,7 @@ impl ManagedDirectory {
                     directory,
                     meta_informations: Arc::new(RwLock::new(MetaInformation {
                         managed_paths: managed_files,
+                        persisted: true,
                     })),
                 })
             }
@@ -197,6 +207,7 @@ impl ManagedDirectory {
             }
             self.directory.sync_directory()?;
             save_managed_paths(self.directory.as_mut(), &meta_informations_wlock)?;
+            meta_informations_wlock.persisted = true;
         }
 
         Ok(GarbageCollectionResult {
@@ -229,19 +240,26 @@ impl ManagedDirectory {
         if !has_changed {
             return Ok(());
         }
-        save_managed_paths(self.directory.as_ref(), &meta_wlock)?;
-        // This is not the first file we add.
-        // Therefore, we are sure that `.managed.json` has been already
-        // properly created and we do not need to sync its parent directory.
-        //
-        // (It might seem like a nicer solution to create the managed_json on the
-        // creation of the ManagedDirectory instance but it would actually
-        // prevent the use of read-only directories..)
-        let managed_file_definitely_already_exists = meta_wlock.managed_paths.len() > 1;
-        if managed_file_definitely_already_exists {
+        // Registered before the file exists, as before, but without `fsync`: the list on disk names the file even if
+        // the process dies right after; `persist_pending` makes it durable once per commit (lucivy 4.5.2). Each
+        // rewrite used to be an `fsync` under `MmapDirectory`, 25 of them for a one-document segment.
+        let mut w = serde_json::to_vec(&meta_wlock.managed_paths)?;
+        writeln!(&mut w)?;
+        self.directory.atomic_write_unsynced(&MANAGED_FILEPATH, &w[..])?;
+        meta_wlock.persisted = false;
+        Ok(())
+    }
+
+    /// **The managed list made durable**, if a new file changed it since: once per commit, before its `meta.json`.
+    /// The directory is synced too, for a `.managed.json` created by this write (the first file of an index).
+    fn persist_managed_paths(&self) -> io::Result<()> {
+        let mut meta_wlock = self.meta_informations.write().expect("Managed file lock poisoned");
+        if meta_wlock.persisted {
             return Ok(());
         }
+        save_managed_paths(self.directory.as_ref(), &meta_wlock)?;
         self.directory.sync_directory()?;
+        meta_wlock.persisted = true;
         Ok(())
     }
 
@@ -328,6 +346,11 @@ impl Directory for ManagedDirectory {
     fn sync_directory(&self) -> io::Result<()> {
         self.directory.sync_directory()?;
         Ok(())
+    }
+
+    fn persist_pending(&self) -> io::Result<()> {
+        self.persist_managed_paths()?;
+        self.directory.persist_pending()
     }
 }
 

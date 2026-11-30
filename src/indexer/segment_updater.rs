@@ -57,6 +57,9 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
             msg.unwrap_or_else(|| "Undefined".to_string())
         )
     )));
+    // What the directory deferred (`.managed.json`, rewritten without `fsync` at each new file) is made durable
+    // once, before the meta.json that names the new files.
+    directory.persist_pending()?;
     directory.sync_directory()?;
     directory.atomic_write(&META_FILEPATH, &buffer[..])?;
     debug!("Saved metas {:?}", serde_json::to_string_pretty(&metas));
