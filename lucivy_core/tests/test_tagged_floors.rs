@@ -181,3 +181,45 @@ fn the_tagged_generations_of_a_directory_are_read_without_opening_it() {
     index.close().unwrap();
     assert!(lucivy_core::tagged::tagged_generations_at(dir.path().join("absent").to_str().unwrap()).is_err(), "no index there");
 }
+
+/// **A change committed outside a tagged commit is part of the next generation** (1 December 2026, rag3weaver red on
+/// 4.6: after `revert_to(g_base)` its index reopened empty). `commit_keeping_generation` (a maintenance, a rebuild)
+/// and `close()` commit the shards and clear their written flag; the next `commit_tagged(g)` took such a shard for
+/// one that had not moved, kept no `meta.<g>.json` for it, and its floor pointed at an older state: `revert_to(g)`
+/// brought it back there. 4.5.1 committed every shard and caught it.
+#[test]
+fn a_change_committed_outside_a_tagged_commit_belongs_to_the_next_generation() {
+    for way in ["commit_keeping_generation", "close"] {
+        let dir = common::scratch("floors-untagged-commit");
+        let path = dir.path().to_str().unwrap().to_string();
+        let index = ShardedHandle::create(&path, &config()).unwrap();
+        for i in 0..8u64 {
+            index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha document {i}") })).unwrap();
+        }
+        index.commit_tagged(1).unwrap();
+        index.add_document_json(50, &serde_json::json!({ "content": "common beta between" })).unwrap();
+        index.delete_by_node_id(3).unwrap();
+        let index = if way == "close" {
+            index.close().unwrap();
+            drop(index);
+            ShardedHandle::open(&path).unwrap()
+        } else {
+            index.commit_keeping_generation().unwrap();
+            index
+        };
+        // Generation 2 holds nothing new of its own: everything since 1 came through the other commit.
+        index.commit_tagged(2).unwrap();
+        let at_2 = snapshot(&index);
+        let ids: Vec<u64> = at_2[0].iter().map(|(id, _)| *id).collect();
+        assert!(ids.contains(&50) && !ids.contains(&3), "{way}: generation 2 as committed: {ids:?}");
+        assert_eq!(snapshot(&ShardedHandle::open_read_only_at(&path, 2).unwrap()), at_2, "{way}: open_read_only_at(2)");
+        index.add_document_json(60, &serde_json::json!({ "content": "common gamma later" })).unwrap();
+        index.commit_tagged(3).unwrap();
+        index.revert_to(2).unwrap();
+        assert_eq!(snapshot(&index), at_2, "{way}: revert_to(2) keeps what came between 1 and 2");
+        index.close().unwrap();
+        drop(index);
+        let index = ShardedHandle::open(&path).unwrap();
+        assert_eq!(snapshot(&index), at_2, "{way}: reopened at 2");
+    }
+}
