@@ -127,3 +127,35 @@ fn release_below_keeps_the_floor_of_a_shard_that_did_not_move() {
     assert_eq!(snapshot(&index), snaps[&4], "revert_to(4) after release_below(4)");
     assert!(ShardedHandle::open_read_only_at(dir.path().to_str().unwrap(), 3).is_err(), "3 is released");
 }
+
+/// **`discard_uncommitted` drops what was not committed** (lucivy 4.6, asked by rag3weaver for a tagged commit that
+/// fails before the shards commit): the adds and the deletes since the last commit are gone, the index answers as at
+/// its last generation, bit for bit, says nothing pending, and the next tagged commit holds only what came after.
+#[test]
+fn discard_uncommitted_drops_what_was_not_committed() {
+    let dir = common::scratch("floors-discard");
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config()).unwrap();
+    for i in 0..8u64 {
+        index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha document {i}") })).unwrap();
+    }
+    index.commit_tagged(1).unwrap();
+    let at_1 = snapshot(&index);
+    for i in 0..4u64 {
+        index.add_document_json(100 + i, &serde_json::json!({ "content": format!("common beta dropped {i}") })).unwrap();
+    }
+    index.delete_by_node_id(2).unwrap();
+    index.discard_uncommitted().unwrap();
+    index.revert_to(1).unwrap();
+    assert_eq!(snapshot(&index), at_1, "back at 1, bit for bit");
+    index.add_document_json(200, &serde_json::json!({ "content": "common gamma kept" })).unwrap();
+    index.commit_tagged(2).unwrap();
+    let at_2 = snapshot(&index);
+    let all: Vec<u64> = at_2[0].iter().map(|(id, _)| *id).collect();
+    assert!(all.contains(&200) && all.contains(&2), "the new document and the one whose delete was dropped: {all:?}");
+    assert!(!all.iter().any(|id| (100..104).contains(id)), "nothing dropped comes back: {all:?}");
+    assert_eq!(index.num_docs(), 9);
+    index.close().unwrap();
+    drop(index);
+    let index = ShardedHandle::open(dir.path().to_str().unwrap()).unwrap();
+    assert_eq!(snapshot(&index), at_2, "reopened at 2");
+}

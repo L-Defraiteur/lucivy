@@ -135,3 +135,51 @@ fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
     index.revert_to(2).unwrap();
     assert_eq!(snap(&index), at_2, "revert_to(2) after the new 3");
 }
+
+/// **A tagged commit that fails, then the caller brings the index back before closing** (lucivy 4.6, rag3weaver's
+/// `flush_blob_store`): failed before the shards commit (`tagged::before_commit`), `discard_uncommitted` then
+/// `revert_to`; failed after (`tagged::before_root`), `revert_to` alone. Either way, closed and reopened, the failed
+/// document is gone and the generation answers bit for bit.
+#[test]
+fn a_failed_tagged_commit_is_brought_back_before_the_close() {
+    let _scenario = fail::FailScenario::setup();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 4
+    })).unwrap();
+    let snap = |index: &ShardedHandle| -> Vec<(u64, u32)> {
+        let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "common" })).unwrap();
+        let results = index.search(&q, 100, None).unwrap();
+        let mut r: Vec<(u64, u32)> = index.node_ids_of(&results).unwrap().into_iter().zip(results.iter().map(|r| r.score.to_bits())).collect();
+        r.sort();
+        r
+    };
+    for door in ["tagged::before_commit", "tagged::before_root"] {
+        let dir = common::scratch("failed-tagged");
+        let path = dir.path().to_str().unwrap().to_string();
+        let index = ShardedHandle::create(&path, &config).unwrap();
+        for i in 0..8u64 {
+            index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
+        }
+        index.commit_tagged(1).unwrap();
+        let at_1 = snap(&index);
+        index.add_document_json(102, &serde_json::json!({ "content": "common gamma failed" })).unwrap();
+        fail::cfg(door, "return").unwrap();
+        assert!(index.commit_tagged(2).is_err(), "{door}: the injected failure");
+        fail::remove(door);
+        if door == "tagged::before_commit" {
+            assert!(index.revert_to(1).is_err(), "{door}: a revert refuses uncommitted documents");
+            index.discard_uncommitted().unwrap();
+        }
+        index.revert_to(1).unwrap();
+        assert_eq!(snap(&index), at_1, "{door}: back at 1, bit for bit");
+        index.close().unwrap();
+        drop(index);
+        let index = ShardedHandle::open(&path).unwrap();
+        assert_eq!(index.tagged_generations().unwrap(), (vec![1], 1), "{door}");
+        assert_eq!(snap(&index), at_1, "{door}: reopened, the failed document is gone");
+        index.add_document_json(103, &serde_json::json!({ "content": "common delta after" })).unwrap();
+        index.commit_tagged(2).unwrap();
+        let after = snap(&index);
+        assert!(after.iter().any(|(id, _)| *id == 103) && !after.iter().any(|(id, _)| *id == 102), "{door}: {after:?}");
+    }
+}
