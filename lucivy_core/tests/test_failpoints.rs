@@ -87,8 +87,9 @@ fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
         r
     };
 
+    // The doors are process-wide: the parent holds the scenario too, or another test's door fires in its commits.
+    let _scenario = fail::FailScenario::setup();
     if let Ok(path) = std::env::var("LUCIVY_TEST_CUT_CHILD") {
-        let _scenario = fail::FailScenario::setup();
         let index = ShardedHandle::create(&path, &config).unwrap();
         for i in 0..8u64 {
             index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
