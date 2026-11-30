@@ -44,6 +44,10 @@ pub struct LucivyHandle {
     pub config: Option<SchemaConfig>,
     /// True if there are uncommitted changes (add/remove/update without commit).
     pub has_uncommitted: AtomicBool,
+    /// **This shard's writer took a change** since the last commit (lucivy 4.6): set by the shard actor when it adds
+    /// or deletes, unlike `has_uncommitted`, which a sharded index sets on every shard before the router picks one.
+    /// A tagged commit leaves the shards without it untouched.
+    pub written: AtomicBool,
     /// The payload the next commit writes in `meta.json` (lucivy 4.4: `lucivy-generation:<g>`, set by
     /// `ShardedHandle::commit_tagged`). Taken by the commit.
     pub next_payload: Mutex<Option<String>>,
@@ -215,6 +219,7 @@ impl LucivyHandle {
             field_map,
             config: Some(config.clone()),
             has_uncommitted: AtomicBool::new(false),
+            written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
     }
@@ -265,6 +270,7 @@ impl LucivyHandle {
             field_map,
             config,
             has_uncommitted: AtomicBool::new(false),
+            written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
     }
@@ -277,6 +283,18 @@ impl LucivyHandle {
     /// Mark that all changes have been committed (or rolled back).
     pub fn mark_committed(&self) {
         self.has_uncommitted.store(false, Ordering::Relaxed);
+        self.written.store(false, Ordering::Relaxed);
+    }
+
+    /// **This shard's writer took a change** (an add or a delete it applied): uncommitted, and written.
+    pub fn mark_written(&self) {
+        self.has_uncommitted.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this shard's writer took a change since the last commit (see `written`).
+    pub fn has_written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
     }
 
     /// Returns true if there are uncommitted changes.
@@ -330,6 +348,7 @@ impl LucivyHandle {
             field_map,
             config,
             has_uncommitted: AtomicBool::new(false),
+            written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
     }

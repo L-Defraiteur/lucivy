@@ -497,6 +497,10 @@ pub fn kept_tagged_generations(directory: &dyn crate::Directory) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// **The first lucivy that reads a tagged shard by its floor** (4.6.0): a shard that took no change in a tagged commit
+/// writes no meta of that generation. A tagged `meta.json` says at least this version in `min_lucivy`.
+pub const TAGGED_FLOORS_SINCE: &str = "4.6.0";
+
 /// The meta file of a kept tagged generation.
 pub fn tagged_meta_path(g: u64) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("meta.{g}.json"))
