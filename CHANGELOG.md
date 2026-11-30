@@ -19,7 +19,11 @@ one entity: 40 to 650 ms, and 44 to 71 files for the caller to make durable).
   (`Directory::persist_pending`, new, nothing by default). A killed process loses nothing; a power loss in the middle
   of a commit may leave files no list names, never read, which no garbage collection takes yet.
 - **One-way door:** a tagged `meta.json` written by 4.6 says `min_lucivy` 4.6.0, raised from an older value. An older
-  lucivy refuses the index; going back to it means reindexing.
+  lucivy refuses the index; going back to it means reindexing. `revert_to` raises it too in the meta it brings back: a meta kept from an older lucivy was put back
+  verbatim, and the index said nowhere that an older lucivy must keep out.
+- **Forward compatibility:** an index tagged by 4.5.1 is read by 4.6 bit for bit at every kept generation, reverted,
+  reopened, committed and released (`tests/test_tagged_compat_4_5_1.rs`, on an index written by 4.5.1 kept in
+  `tests/compat_data/tagged_4_5_1`).
 - Witnesses: `tests/managed_json_once_per_commit.rs` (ld-lucivy), `lucivy_core/tests/test_tagged_floors.rs` (nothing
   written in the other shards; every kept generation back bit for bit through `open_read_only_at`, `revert_to`, a
   reopen and `release_below`), `a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit` (`--features failpoints`:
