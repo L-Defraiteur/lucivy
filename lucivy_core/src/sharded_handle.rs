@@ -355,7 +355,7 @@ impl<S: crate::blob_store::BlobStore> ShardStorage for BlobShardStorage<S> {
 pub(crate) const SHARD_STATS_FILE: &str = "_shard_stats.bin";
 
 /// Config file for the sharded index (number of shards + schema).
-const SHARD_CONFIG_FILE: &str = "_shard_config.json";
+pub(crate) const SHARD_CONFIG_FILE: &str = "_shard_config.json";
 
 // ─── Shard Actor Messages ───────────────────────────────────────────────────
 //
@@ -1642,7 +1642,7 @@ pub struct ShardedHandle {
     /// Original config.
     pub config: SchemaConfig,
     /// True if deletes happened since last resync.
-    has_deletes: AtomicBool,
+    pub(crate) has_deletes: AtomicBool,
     /// Set by `close()`: the actor pools are stopped, every entry point
     /// answers with an error instead of queueing on a dead actor.
     closed: AtomicBool,
