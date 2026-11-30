@@ -135,6 +135,17 @@ impl ShardedHandle {
             .map_err(|e| format!("shard_{i}: generations.json: {e}"))
     }
 
+    /// Whether a shard's `meta.json` is, byte for byte, its meta of the floor of `current`: nothing committed since.
+    fn is_at_its_floor(shard: &LucivyHandle, i: usize, own: &[u64], current: u64) -> Result<bool, String> {
+        let Some(floor) = floor_of(own, current) else { return Ok(false) };
+        let dir = shard.index.directory();
+        let now = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
+        match dir.atomic_read(&ld_lucivy::index::tagged_meta_path(floor)) {
+            Ok(kept) => Ok(now == kept),
+            Err(_) => Ok(false),
+        }
+    }
+
     fn delete_shard_meta(shard: &LucivyHandle, k: u64) -> Result<(), String> {
         match shard.index.directory().delete(&ld_lucivy::index::tagged_meta_path(k)) {
             Ok(()) | Err(DeleteError::FileDoesNotExist(_)) => Ok(()),
@@ -155,9 +166,17 @@ impl ShardedHandle {
         }
         // Every change accepted so far has reached its shard: the shards that took one are known.
         self.drain_pipeline();
-        let touched: Vec<usize> = (0..self.shards.len())
-            .filter(|&i| self.shards[i].has_written() || owns[i].is_empty())
-            .collect();
+        // A shard moved since its floor if its writer took a change, or if its meta.json is no longer the meta of its
+        // floor: a commit that made no generation (`commit_keeping_generation`, `close`) committed changes and cleared
+        // the written flag, and those changes belong to `g` (1 December 2026: taken for unmoved, such a shard kept its
+        // older floor, and `revert_to(g)` brought rag3weaver's index back empty). A merge also rewrites meta.json: the
+        // shard then commits for nothing, which is only a few writes.
+        let mut touched: Vec<usize> = Vec::new();
+        for (i, shard) in self.shards.iter().enumerate() {
+            if shard.has_written() || owns[i].is_empty() || !Self::is_at_its_floor(shard, i, &owns[i], current)? {
+                touched.push(i);
+            }
+        }
         for (i, shard) in self.shards.iter().enumerate() {
             if touched.contains(&i) {
                 // generations.json names g before the commit and before meta.<g>.json: a merge that collects in
