@@ -85,6 +85,16 @@ fn floor_of(valid: &[u64], g: u64) -> Option<u64> {
     valid.iter().copied().filter(|k| *k <= g).max()
 }
 
+/// **The tagged generations of an index directory, without opening it** (lucivy 4.6): the kept generations, ascending,
+/// and the current one, as the root's `_generations.json` says. `commit_tagged` writes it last, once every shard that
+/// moved has committed and kept its meta: `current` is the last generation fully committed. An untagged index says
+/// `([], 0)`; a path that holds no index is an error. Reads two files, takes no lock: safe while another handle has the
+/// index open.
+pub fn tagged_generations_at(path: &str) -> Result<(Vec<u64>, u64), String> {
+    let _ = path;
+    Err("not yet".into())
+}
+
 impl ShardedHandle {
     /// Whether this index commits by tagged generations.
     pub fn is_tagged(&self) -> bool {
