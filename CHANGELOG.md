@@ -21,6 +21,10 @@ one entity: 40 to 650 ms, and 44 to 71 files for the caller to make durable).
 - **One-way door:** a tagged `meta.json` written by 4.6 says `min_lucivy` 4.6.0, raised from an older value. An older
   lucivy refuses the index; going back to it means reindexing. `revert_to` raises it too in the meta it brings back: a meta kept from an older lucivy was put back
   verbatim, and the index said nowhere that an older lucivy must keep out.
+- **`ShardedHandle::discard_uncommitted()`**, new: drops the adds and deletes not yet committed on every shard (the
+  writer's `rollback`) and brings the router back to its last commit. For a caller whose tagged commit failed before
+  the shards committed: discard, then `revert_to` the generation its database keeps (a revert refuses uncommitted
+  documents). Test doors `tagged::before_commit` and `tagged::before_root` (`--features failpoints`).
 - **Forward compatibility:** an index tagged by 4.5.1 is read by 4.6 bit for bit at every kept generation, reverted,
   reopened, committed and released (`tests/test_tagged_compat_4_5_1.rs`, on an index written by 4.5.1 kept in
   `tests/compat_data/tagged_4_5_1`).
