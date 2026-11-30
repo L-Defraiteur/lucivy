@@ -308,6 +308,31 @@ impl ShardedHandle {
     /// shards committed: its changes are dropped, then `revert_to` brings the index back to the generation its database
     /// keeps (a revert refuses uncommitted documents). The readers see nothing: they only ever saw the last commit.
     pub fn discard_uncommitted(&self) -> Result<(), String> {
+        if self.read_only {
+            return Err("a read-only handle has nothing to discard".into());
+        }
+        // Every change accepted so far has reached its shard, and is dropped there.
+        self.drain_pipeline();
+        for (i, shard) in self.shards.iter().enumerate() {
+            if shard.has_uncommitted() {
+                let mut guard = shard.writer.lock().map_err(|_| format!("shard_{i}: writer lock poisoned"))?;
+                if let Some(writer) = guard.as_mut() {
+                    writer.rollback().map_err(|e| format!("shard_{i}: rollback: {e}"))?;
+                }
+            }
+            shard.next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
+            shard.mark_committed();
+        }
+        // The router counted the dropped documents (their node ids and tokens): back to the last commit's state.
+        let router = if self.storage.root_file_exists(SHARD_STATS_FILE) {
+            ShardRouter::from_bytes(&self.storage.read_root_file(SHARD_STATS_FILE)?)?
+        } else {
+            let config = crate::query::SchemaConfig::from_stored_json(&self.storage.read_root_file(crate::sharded_handle::SHARD_CONFIG_FILE)?)
+                .map_err(|e| format!("cannot parse shard config: {e}"))?;
+            ShardRouter::with_options(self.shards.len(), config.df_threshold.unwrap_or(5000), config.balance_weight.unwrap_or(0.2))
+        };
+        *self.router.lock().map_err(|_| "router lock poisoned")? = router;
+        self.has_deletes.store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
