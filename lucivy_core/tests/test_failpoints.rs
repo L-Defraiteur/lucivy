@@ -67,3 +67,60 @@ fn revert_to_is_all_or_nothing() {
     assert_eq!(index.num_docs(), docs, "the four shards stay at generation 2");
     assert_eq!(index.tagged_generations().unwrap(), (vec![1, 2], 2));
 }
+
+/// **A tagged commit dies after a shard wrote its `meta.<g>.json` and before the root names `g`** (lucivy 4.6, 30
+/// November 2026). The shard's meta.json and own list say `g`, the root does not: reopened, the index comes back to
+/// the generation the root keeps, bit for bit; the next `commit_tagged(g)`, which another shard takes, does not read
+/// the orphan, nor does any revert after it.
+#[test]
+fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("floors-cut");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 4
+    })).unwrap();
+    let snap = |index: &ShardedHandle| -> Vec<(u64, u32)> {
+        let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "common" })).unwrap();
+        let results = index.search(&q, 100, None).unwrap();
+        let mut r: Vec<(u64, u32)> = index.node_ids_of(&results).unwrap().into_iter().zip(results.iter().map(|r| r.score.to_bits())).collect();
+        r.sort();
+        r
+    };
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    for i in 0..8u64 {
+        index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
+    }
+    index.commit_tagged(1).unwrap();
+    index.add_document_json(101, &serde_json::json!({ "content": "common beta" })).unwrap();
+    index.commit_tagged(2).unwrap();
+    let at_2 = snap(&index);
+
+    index.add_document_json(102, &serde_json::json!({ "content": "common gamma cut" })).unwrap();
+    fail::cfg("tagged::before_root", "return").unwrap();
+    assert!(index.commit_tagged(3).is_err(), "the injected death");
+    fail::remove("tagged::before_root");
+    let orphan_shard = (0..4).find(|i| dir.path().join(format!("shard_{i}/meta.3.json")).exists()).expect("a shard wrote meta.3.json");
+    drop(index);
+
+    // Reopened as the caller does after a death: the directory is ahead of the root, it goes back.
+    let index = ShardedHandle::open(&path).unwrap();
+    assert!(index.tagged_generations().is_err(), "a shard says 3, the root 2: seen");
+    index.revert_to(2).unwrap();
+    assert_eq!(snap(&index), at_2, "back at 2, bit for bit");
+    assert_eq!(index.tagged_generations().unwrap(), (vec![1, 2], 2));
+
+    // Generation 3 again, taken by another shard: a delete of a document that lives elsewhere.
+    let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "alpha" })).unwrap();
+    let results = index.search(&q, 100, None).unwrap();
+    let ids = index.node_ids_of(&results).unwrap();
+    let elsewhere = ids.iter().zip(results.iter()).find(|(_, r)| r.shard_id != orphan_shard).map(|(id, _)| *id).expect("a document in another shard");
+    index.delete_by_node_id(elsewhere).unwrap();
+    index.commit_tagged(3).unwrap();
+    let at_3 = snap(&index);
+    assert!(!at_3.iter().any(|(id, _)| *id == 102), "the cut document is gone for good");
+    let read = ShardedHandle::open_read_only_at(&path, 3).unwrap();
+    assert_eq!(snap(&read), at_3, "open_read_only_at(3) reads the new 3, not the orphan");
+    index.revert_to(2).unwrap();
+    assert_eq!(snap(&index), at_2, "revert_to(2) after the new 3");
+}
