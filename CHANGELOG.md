@@ -25,6 +25,9 @@ one entity: 40 to 650 ms, and 44 to 71 files for the caller to make durable).
   writer's `rollback`) and brings the router back to its last commit. For a caller whose tagged commit failed before
   the shards committed: discard, then `revert_to` the generation its database keeps (a revert refuses uncommitted
   documents). Test doors `tagged::before_commit` and `tagged::before_root` (`--features failpoints`).
+- **`lucivy_core::tagged::tagged_generations_at(path)`**, new: the kept generations and the current one of an index
+  directory, without opening it (the root's `_generations.json`, written last by `commit_tagged`). For a caller's open
+  guard that must see a directory ahead of its database.
 - **Forward compatibility:** an index tagged by 4.5.1 is read by 4.6 bit for bit at every kept generation, reverted,
   reopened, committed and released (`tests/test_tagged_compat_4_5_1.rs`, on an index written by 4.5.1 kept in
   `tests/compat_data/tagged_4_5_1`).

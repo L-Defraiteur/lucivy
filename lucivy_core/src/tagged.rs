@@ -91,8 +91,19 @@ fn floor_of(valid: &[u64], g: u64) -> Option<u64> {
 /// `([], 0)`; a path that holds no index is an error. Reads two files, takes no lock: safe while another handle has the
 /// index open.
 pub fn tagged_generations_at(path: &str) -> Result<(Vec<u64>, u64), String> {
-    let _ = path;
-    Err("not yet".into())
+    let root = Path::new(path);
+    if !root.join(crate::sharded_handle::SHARD_CONFIG_FILE).exists() {
+        return Err(format!("no lucivy index in {path}"));
+    }
+    match std::fs::read(root.join(ROOT_GENERATIONS)) {
+        Ok(bytes) => {
+            let (mut kept, current) = parse_state(&bytes)?;
+            kept.sort_unstable();
+            Ok((kept, current))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), 0)),
+        Err(e) => Err(format!("{path}/{ROOT_GENERATIONS}: {e}")),
+    }
 }
 
 impl ShardedHandle {
