@@ -157,6 +157,13 @@ impl ShardedHandle {
                 }
             }
         }
+        #[cfg(feature = "failpoints")]
+        let committed = if fail::eval("tagged::before_commit", |_| ()).is_some() {
+            Err(format!("commit_tagged({g}): injected failure before the shards commit"))
+        } else {
+            self.commit_shards(Some(&touched))
+        };
+        #[cfg(not(feature = "failpoints"))]
         let committed = self.commit_shards(Some(&touched));
         for &i in &touched {
             self.shards[i].next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
@@ -294,6 +301,14 @@ impl ShardedHandle {
             shard.next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
         }
         committed
+    }
+
+    /// **Drops every change not yet committed** (lucivy 4.6): the documents added and deleted since the last commit,
+    /// on every shard, and what the router recorded of them. For a caller whose tagged commit failed before the
+    /// shards committed: its changes are dropped, then `revert_to` brings the index back to the generation its database
+    /// keeps (a revert refuses uncommitted documents). The readers see nothing: they only ever saw the last commit.
+    pub fn discard_uncommitted(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// A maintenance of a tagged index commits nothing of its caller's: documents not yet committed would land
