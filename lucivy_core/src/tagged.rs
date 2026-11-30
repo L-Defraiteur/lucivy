@@ -61,6 +61,24 @@ fn valid_generations(own: &[u64], root_kept: &[u64]) -> Vec<u64> {
     valid
 }
 
+/// **A kept meta brought back, marked for 4.6**: a meta written by an older lucivy says an older `min_lucivy`, and a
+/// revert by 4.6 put it back verbatim — the index then said nowhere that an older lucivy must keep out, and one that
+/// opened it would rewrite each shard's list from the root's and lose a floor (seen on an index tagged by 4.5.1, 30
+/// November 2026). The bytes are kept as they are when the meta already says 4.6.0 or later.
+fn marked_for_floors(meta: &[u8]) -> Result<Vec<u8>, String> {
+    let parse = |v: &str| -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect() };
+    let mut value: serde_json::Value = serde_json::from_slice(meta).map_err(|e| e.to_string())?;
+    let since = ld_lucivy::index::TAGGED_FLOORS_SINCE;
+    let current = value["index_settings"]["min_lucivy"].as_str().map(parse);
+    if current.is_some_and(|v| v >= parse(since)) {
+        return Ok(meta.to_vec());
+    }
+    value["index_settings"]["min_lucivy"] = serde_json::Value::String(since.to_string());
+    let mut bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 /// **The floor of `g`** among a shard's valid generations: the highest one at or below `g`. The shard's state at
 /// generation `g` is its `meta.<floor>.json` (a shard that took no change since the floor is the same at `g`).
 fn floor_of(valid: &[u64], g: u64) -> Option<u64> {
@@ -222,6 +240,7 @@ impl ShardedHandle {
                 let floor = floor_of(&owns[i], g).ok_or_else(|| format!("shard_{i} keeps no generation at or below {g}"))?;
                 let before = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
                 let target = dir.atomic_read(&ld_lucivy::index::tagged_meta_path(floor)).map_err(|e| format!("shard_{i}: meta.{floor}.json: {e}"))?;
+                let target = marked_for_floors(&target).map_err(|e| format!("shard_{i}: meta.{floor}.json: {e}"))?;
                 if before == target {
                     return Ok(None);
                 }
