@@ -1,8 +1,19 @@
-# lucivy 4.5.1
+# lucivy 4.6.0
 
 **One index answers every question, and every answer is checked.** The default index answers exact substrings, matches across separators, typos across token boundaries, regular expressions and two-character needles — with BM25 and the exact bytes of every match — and nothing to configure per question; the ground-truth harness compares every answer to a scan of the files. From Node.js. Runs in your process, in your transaction (bring your own storage), and the same engine runs in the browser. Powered by Rust via napi-rs, MIT.
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — runs entirely in your browser via WASM.
+
+### What's new in 4.6.0
+
+- **A tagged commit writes nothing in a shard that took no change.** A one-document `commit_tagged` used to commit
+  the four shards and rewrite five files in each; a shard that took no change is now left untouched, and its state at
+  a generation is its meta of the floor of that generation. `revert_to`, `open_read_only_at`, `release_below` and
+  `tagged_generations` follow the floor.
+- **`.managed.json` is made durable once per commit**, not at every new file: about half the `fsync` of a small commit
+  under the default directory.
+- **One-way:** an index a 4.6 writer committed says `min_lucivy` 4.6.0; an older lucivy refuses to open it (going back
+  means reindexing).
 
 ### What's new in 4.5.1
 
@@ -197,7 +208,7 @@ Still there from 2.x: SFX-only engine, distributed search (`exportStats` / `merg
 ## Install
 
 ```bash
-npm install lucivy   # 4.5.1
+npm install lucivy   # 4.6.0
 ```
 
 ## Quick start

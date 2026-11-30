@@ -1,3 +1,30 @@
+Lucivy 4.6.0 — 30 November 2026
+===============================
+
+Fewer writes and fewer `fsync` for a small commit, measured on a copy of rag3db's full-text index (one document of
+one entity: 40 to 650 ms, and 44 to 71 files for the caller to make durable).
+
+- **A tagged commit writes nothing in a shard that took no change.** `commit_tagged(g)` committed every shard and
+  wrote, in each, `meta.json`, `generations.json` twice, `meta.<g>.json` and `.managed.json`. Only the shards whose
+  writer took an add or a delete commit now (a new `written` flag, set by the shard actor; `has_uncommitted` is set on
+  every shard before the router picks one). A shard's state at `g` is its `meta.<floor>.json`, the highest of its own
+  generations at or below `g` that the root keeps, or older than all the root keeps. `revert_to(g)` brings each shard to
+  its floor (untouched if already there), `open_read_only_at(g)` reads it, `release_below(g)` keeps each shard's floor
+  of the lowest generation left, and `tagged_generations` accepts a shard between its floor and the current generation.
+  A `meta.<g>.json` left by a commit cut before the root names `g` is never read; if `g` is used again by a commit that
+  leaves that shard untouched, it is deleted.
+- **`.managed.json` is made durable once per commit.** `ManagedDirectory` rewrote it with `atomic_write` (an `fsync`
+  under `MmapDirectory`) at every new file: 14 times for a one-document commit. It is now rewritten without `fsync`
+  (`Directory::atomic_write_unsynced`, new, defaults to `atomic_write`) and made durable once before `meta.json`
+  (`Directory::persist_pending`, new, nothing by default). A killed process loses nothing; a power loss in the middle
+  of a commit may leave files no list names, never read, which no garbage collection takes yet.
+- **One-way door:** a tagged `meta.json` written by 4.6 says `min_lucivy` 4.6.0, raised from an older value. An older
+  lucivy refuses the index; going back to it means reindexing.
+- Witnesses: `tests/managed_json_once_per_commit.rs` (ld-lucivy), `lucivy_core/tests/test_tagged_floors.rs` (nothing
+  written in the other shards; every kept generation back bit for bit through `open_read_only_at`, `revert_to`, a
+  reopen and `release_below`), `a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit` (`--features failpoints`:
+  a child process dies at the door between the shards' metas and the root, the parent reopens).
+
 Lucivy 4.5.1 — 22 November 2026
 ===============================
 
