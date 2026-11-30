@@ -7,6 +7,7 @@ mod common;
 use lucivy_core::maintenance::MaintenanceRequest;
 use lucivy_core::query::SchemaConfig;
 use lucivy_core::sharded_handle::ShardedHandle;
+use std::path::Path;
 
 /// **`maintain` names the segment of a text cited again after its reprieve** (19 November 2026). A
 /// compaction that does not see a segment (the door hides one) puts its texts in reprieve; the next
@@ -69,14 +70,12 @@ fn revert_to_is_all_or_nothing() {
 }
 
 /// **A tagged commit dies after a shard wrote its `meta.<g>.json` and before the root names `g`** (lucivy 4.6, 30
-/// November 2026). The shard's meta.json and own list say `g`, the root does not: reopened, the index comes back to
-/// the generation the root keeps, bit for bit; the next `commit_tagged(g)`, which another shard takes, does not read
-/// the orphan, nor does any revert after it.
+/// November 2026). A real death: a child process builds generations 1 and 2, writes what generation 2 answers, then
+/// dies in `commit_tagged(3)` at the door, by `abort` (no destructor, no `close`). Reopened by the parent, the index
+/// says that a shard is ahead, comes back to 2 bit for bit; the next `commit_tagged(3)`, taken by another shard, does
+/// not read the orphan, nor does any revert after it.
 #[test]
 fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
-    let _scenario = fail::FailScenario::setup();
-    let dir = common::scratch("floors-cut");
-    let path = dir.path().to_str().unwrap().to_string();
     let config: SchemaConfig = serde_json::from_value(serde_json::json!({
         "fields": [{ "name": "content", "type": "text" }], "shards": 4
     })).unwrap();
@@ -87,23 +86,34 @@ fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
         r.sort();
         r
     };
-    let index = ShardedHandle::create(&path, &config).unwrap();
-    for i in 0..8u64 {
-        index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
+
+    if let Ok(path) = std::env::var("LUCIVY_TEST_CUT_CHILD") {
+        let _scenario = fail::FailScenario::setup();
+        let index = ShardedHandle::create(&path, &config).unwrap();
+        for i in 0..8u64 {
+            index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
+        }
+        index.commit_tagged(1).unwrap();
+        index.add_document_json(101, &serde_json::json!({ "content": "common beta" })).unwrap();
+        index.commit_tagged(2).unwrap();
+        std::fs::write(format!("{path}.at_2.json"), serde_json::to_vec(&snap(&index)).unwrap()).unwrap();
+        index.add_document_json(102, &serde_json::json!({ "content": "common gamma cut" })).unwrap();
+        fail::cfg("tagged::before_root", "return").unwrap();
+        assert!(index.commit_tagged(3).is_err(), "the injected death");
+        std::process::abort();
     }
-    index.commit_tagged(1).unwrap();
-    index.add_document_json(101, &serde_json::json!({ "content": "common beta" })).unwrap();
-    index.commit_tagged(2).unwrap();
-    let at_2 = snap(&index);
 
-    index.add_document_json(102, &serde_json::json!({ "content": "common gamma cut" })).unwrap();
-    fail::cfg("tagged::before_root", "return").unwrap();
-    assert!(index.commit_tagged(3).is_err(), "the injected death");
-    fail::remove("tagged::before_root");
-    let orphan_shard = (0..4).find(|i| dir.path().join(format!("shard_{i}/meta.3.json")).exists()).expect("a shard wrote meta.3.json");
-    drop(index);
+    let dir = common::scratch("floors-cut");
+    let path = dir.path().join("index").to_str().unwrap().to_string();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit", "--exact", "--nocapture", "--test-threads", "1"])
+        .env("LUCIVY_TEST_CUT_CHILD", &path)
+        .status().unwrap();
+    assert!(!child.success(), "the child dies at the door");
+    let at_2: Vec<(u64, u32)> = serde_json::from_slice(&std::fs::read(format!("{path}.at_2.json")).unwrap()).unwrap();
+    let orphan_shard = (0..4).find(|i| Path::new(&path).join(format!("shard_{i}/meta.3.json")).exists()).expect("a shard wrote meta.3.json");
 
-    // Reopened as the caller does after a death: the directory is ahead of the root, it goes back.
+    // Reopened as the caller does after a death: a shard is ahead of the root, the index goes back.
     let index = ShardedHandle::open(&path).unwrap();
     assert!(index.tagged_generations().is_err(), "a shard says 3, the root 2: seen");
     index.revert_to(2).unwrap();
@@ -119,6 +129,7 @@ fn a_tagged_commit_cut_before_the_root_comes_back_bit_for_bit() {
     index.commit_tagged(3).unwrap();
     let at_3 = snap(&index);
     assert!(!at_3.iter().any(|(id, _)| *id == 102), "the cut document is gone for good");
+    assert!(!at_3.iter().any(|(id, _)| *id == elsewhere), "the delete of the new 3 holds");
     let read = ShardedHandle::open_read_only_at(&path, 3).unwrap();
     assert_eq!(snap(&read), at_3, "open_read_only_at(3) reads the new 3, not the orphan");
     index.revert_to(2).unwrap();
