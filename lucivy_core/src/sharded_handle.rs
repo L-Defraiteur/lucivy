@@ -978,7 +978,7 @@ impl luciole::Actor for ShardActor {
                         if let Err(e) = added {
                             self.lost.push(format!("shard_{}: a document refused by the writer ({e})", self.shard_id));
                         }
-                        handle.mark_uncommitted();
+                        handle.mark_written();
                     }
                     None => self.lost.push(format!("shard_{}: a document dropped, the shard has no writer", self.shard_id)),
                 }
@@ -1122,7 +1122,7 @@ impl luciole::Actor for ShardActor {
                 match guard.as_mut() {
                     Some(writer) => {
                         writer.delete_term(term);
-                        handle.mark_uncommitted();
+                        handle.mark_written();
                     }
                     None => self.lost.push(format!("shard_{}: a delete skipped, the shard has no writer", self.shard_id)),
                 }
@@ -1410,7 +1410,7 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
                             } else {
                                 writer.add_document(doc)
                             };
-                            res.map(|_| { handle.mark_uncommitted(); })
+                            res.map(|_| { handle.mark_written(); })
                                 .map_err(|e| format!("insert shard_{shard_id}: {e}"))
                         }
                         None => Err(format!("shard_{shard_id} is closed")),
@@ -1478,7 +1478,7 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
                     match guard.as_mut() {
                         Some(writer) => {
                             writer.delete_term(term);
-                            handle.mark_uncommitted();
+                            handle.mark_written();
                             Ok(())
                         }
                         None => Err(format!("shard_{shard_id} is closed")),
@@ -2132,7 +2132,7 @@ impl ShardedHandle {
         }
     }
 
-    fn drain_pipeline(&self) {
+    pub(crate) fn drain_pipeline(&self) {
         self.reader_pool.drain("drain_readers");
         self.router_ref.request(
             |r| RouterMsg::Drain(luciole::DrainMsg(r)),
@@ -3028,21 +3028,36 @@ impl ShardedHandle {
     }
 
     pub(crate) fn commit_inner(&self) -> Result<(), String> {
+        self.commit_shards(None)
+    }
+
+    /// The commit of `commit_inner`, on every shard (`None`) or on these shards only (lucivy 4.6: a tagged commit
+    /// leaves the shards that took no change untouched, nothing written in them).
+    pub(crate) fn commit_shards(&self, only: Option<&[usize]>) -> Result<(), String> {
         self.ensure_open()?;
         self.ensure_writable()?;
         self.drain_pipeline();
 
-        // Scatter commit to all shards in parallel.
-        let results: Vec<Result<(), String>> = self.shard_pool.scatter(
-            |r| ShardMsg::Commit { fast: false, reply: r },
-            "commit_shard",
-        );
-        for (i, result) in results.into_iter().enumerate() {
+        // Scatter commit to the shards in parallel.
+        let results: Vec<(usize, Result<(), String>)> = match only {
+            None => self.shard_pool.scatter(
+                |r| ShardMsg::Commit { fast: false, reply: r },
+                "commit_shard",
+            ).into_iter().enumerate().collect(),
+            Some(targets) => self.shard_pool.scatter_to(
+                targets,
+                |_, r| ShardMsg::Commit { fast: false, reply: r },
+                "commit_shard",
+            ),
+        };
+        for (i, result) in results {
             result.map_err(|e| format!("commit shard_{i}: {e}"))?;
         }
 
-        for shard in self.shards.iter() {
-            let _ = shard.reader.reload();
+        for (i, shard) in self.shards.iter().enumerate() {
+            if only.is_none_or(|t| t.contains(&i)) {
+                let _ = shard.reader.reload();
+            }
         }
 
         let mut router = self.router.lock().map_err(|_| "router lock poisoned")?;

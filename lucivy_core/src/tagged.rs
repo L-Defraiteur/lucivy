@@ -4,8 +4,11 @@
 //! brings the four shards back to one of them (`revert_to`, all or nothing), or opens one for reading without
 //! touching the directory (`open_read_only_at`).
 //!
-//! On disk, per shard: `meta.<g>.json`, a copy of `meta.json` taken at each tagged commit, and `generations.json`,
-//! `{"kept": [...], "current": g}`. At the root: `_shard_stats.<g>.bin` and `_generations.json`, the same list. A
+//! On disk, per shard: `meta.<g>.json`, a copy of `meta.json` taken at each tagged commit the shard took part in, and
+//! `generations.json`, `{"kept": [...], "current": g}`, the generations it keeps a meta of. At the root:
+//! `_shard_stats.<g>.bin` and `_generations.json`, the generations the caller keeps, the authority. Since 4.6 a tagged
+//! commit writes nothing in a shard that took no change: a shard at generation `g` is its meta of the **floor** of
+//! `g`, the highest of its generations at or below `g` that the root keeps or that is older than all the root keeps. A
 //! shard's own generation is the payload of its `meta.json` (`lucivy-generation:<g>`), which merges and compactions
 //! carry over: a revert cut between two shards is seen. The garbage collection and the deletion of consumed
 //! dictionary pairs spare whatever a kept meta names (`ld_lucivy`), and `meta.json` carries `min_lucivy` so that an
@@ -45,6 +48,25 @@ fn shard_generation(shard: &LucivyHandle) -> Result<Option<u64>, String> {
     Ok(metas.payload.as_deref().and_then(|p| p.strip_prefix(PAYLOAD_PREFIX)).and_then(|g| g.parse().ok()))
 }
 
+/// **The generations of a shard's own list that count** (lucivy 4.6): those the root keeps, and those older than
+/// every generation the root keeps (a floor `release_below` left to a shard that took no change since). A generation
+/// above them is the leftover of a commit cut before the root was written: never read.
+fn valid_generations(own: &[u64], root_kept: &[u64]) -> Vec<u64> {
+    let lowest = root_kept.iter().min().copied();
+    let mut valid: Vec<u64> = own.iter().copied()
+        .filter(|k| root_kept.contains(k) || lowest.is_some_and(|m| *k < m))
+        .collect();
+    valid.sort_unstable();
+    valid.dedup();
+    valid
+}
+
+/// **The floor of `g`** among a shard's valid generations: the highest one at or below `g`. The shard's state at
+/// generation `g` is its `meta.<floor>.json` (a shard that took no change since the floor is the same at `g`).
+fn floor_of(valid: &[u64], g: u64) -> Option<u64> {
+    valid.iter().copied().filter(|k| *k <= g).max()
+}
+
 impl ShardedHandle {
     /// Whether this index commits by tagged generations.
     pub fn is_tagged(&self) -> bool {
@@ -58,35 +80,72 @@ impl ShardedHandle {
         parse_state(&self.storage.read_root_file(ROOT_GENERATIONS)?)
     }
 
-    fn write_shard_state(&self, kept: &[u64], current: u64) -> Result<(), String> {
-        for (i, shard) in self.shards.iter().enumerate() {
-            shard.index.directory().atomic_write(Path::new(ld_lucivy::index::TAGGED_GENERATIONS_FILE), &state_json(kept, current))
-                .map_err(|e| format!("shard_{i}: generations.json: {e}"))?;
-        }
-        Ok(())
+    /// **The tagged generations of each shard** (lucivy 4.6): its own `generations.json` lists the generations it
+    /// keeps a `meta.<g>.json` of, among those that count (see `valid_generations`). A shard that took no change in a
+    /// tagged commit writes nothing, and its state at that generation is its meta of the floor (`floor_of`).
+    fn shard_generations(&self) -> Result<(Vec<u64>, u64, Vec<Vec<u64>>), String> {
+        let (kept, current) = self.tagged_state()?;
+        let owns = self.shards.iter()
+            .map(|shard| valid_generations(&ld_lucivy::index::kept_tagged_generations(shard.index.directory()), &kept))
+            .collect();
+        Ok((kept, current, owns))
     }
 
-    /// Commits every shard as generation `g`, strictly above the current one. The tagged generations from the last
-    /// released one up stay on disk until `release_below`.
+    fn write_shard_own(shard: &LucivyHandle, i: usize, own: &[u64], current: u64) -> Result<(), String> {
+        shard.index.directory().atomic_write(Path::new(ld_lucivy::index::TAGGED_GENERATIONS_FILE), &state_json(own, current))
+            .map_err(|e| format!("shard_{i}: generations.json: {e}"))
+    }
+
+    fn delete_shard_meta(shard: &LucivyHandle, k: u64) -> Result<(), String> {
+        match shard.index.directory().delete(&ld_lucivy::index::tagged_meta_path(k)) {
+            Ok(()) | Err(DeleteError::FileDoesNotExist(_)) => Ok(()),
+            Err(e) => Err(format!("meta.{k}.json: {e}")),
+        }
+    }
+
+    /// **Commits as generation `g`** the shards that took a change, strictly above the current generation; a shard
+    /// that took none is left untouched, nothing written in it (lucivy 4.6: a one-document commit wrote meta.json,
+    /// generations.json twice, meta.<g>.json and .managed.json in each of the four shards, about 12 of the 44 files
+    /// a caller syncs for it). Its state at `g` is its meta of the floor. A shard that keeps no generation yet (the
+    /// first tagged commit) always commits. The tagged generations from the last released one up stay on disk until
+    /// `release_below`.
     pub fn commit_tagged(&self, g: u64) -> Result<(), String> {
-        let (mut kept, current) = self.tagged_state()?;
+        let (mut kept, current, owns) = self.shard_generations()?;
         if g <= current && !kept.is_empty() {
             return Err(format!("commit_tagged({g}): the index is at generation {current}, a tagged commit goes above it"));
         }
-        // The shards are marked tagged before their commit, so that its meta.json already says min_lucivy.
-        self.write_shard_state(&kept, current)?;
-        for shard in &self.shards {
-            *shard.next_payload.lock().map_err(|_| "payload lock poisoned")? = Some(format!("{PAYLOAD_PREFIX}{g}"));
+        // Every change accepted so far has reached its shard: the shards that took one are known.
+        self.drain_pipeline();
+        let touched: Vec<usize> = (0..self.shards.len())
+            .filter(|&i| self.shards[i].has_written() || owns[i].is_empty())
+            .collect();
+        for (i, shard) in self.shards.iter().enumerate() {
+            if touched.contains(&i) {
+                // generations.json names g before the commit and before meta.<g>.json: a merge that collects in
+                // between keeps it, and the shard is marked tagged before its commit, so that its meta.json already
+                // says min_lucivy. A cut commit leaves g in this list only, above the root: it does not count.
+                let mut own = owns[i].clone();
+                own.push(g);
+                Self::write_shard_own(shard, i, &own, g)?;
+                *shard.next_payload.lock().map_err(|_| "payload lock poisoned")? = Some(format!("{PAYLOAD_PREFIX}{g}"));
+            } else {
+                // Changes counted on every shard before the router picked one: none reached this one.
+                shard.mark_committed();
+                // A meta.<g>.json left by a commit of g cut before the root was written, g now used again: it would
+                // become this shard's floor. It goes, and the list that named it.
+                if shard.index.directory().exists(&ld_lucivy::index::tagged_meta_path(g)).unwrap_or(false) {
+                    Self::delete_shard_meta(shard, g).map_err(|e| format!("shard_{i}: {e}"))?;
+                    Self::write_shard_own(shard, i, &owns[i], current)?;
+                }
+            }
         }
-        let committed = self.commit_inner();
-        for shard in &self.shards {
-            shard.next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
+        let committed = self.commit_shards(Some(&touched));
+        for &i in &touched {
+            self.shards[i].next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
         }
         committed?;
-        // generations.json names g before meta.<g>.json is written: a merge that collects in between keeps it.
-        kept.push(g);
-        self.write_shard_state(&kept, g)?;
-        for (i, shard) in self.shards.iter().enumerate() {
+        for &i in &touched {
+            let shard = &self.shards[i];
             // The dictionary fold rewrites meta.json in the background after a commit: the copy waits for it, and
             // takes a meta.json that says generation g, never an earlier one.
             shard.index.dictionary_fold().wait_settled();
@@ -97,25 +156,38 @@ impl ShardedHandle {
             let meta = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
             dir.atomic_write(&ld_lucivy::index::tagged_meta_path(g), &meta).map_err(|e| format!("shard_{i}: meta.{g}.json: {e}"))?;
         }
+        #[cfg(feature = "failpoints")]
+        if fail::eval("tagged::before_root", |_| ()).is_some() {
+            return Err(format!("commit_tagged({g}): injected death before the root names it"));
+        }
+        kept.push(g);
         let stats = self.storage.read_root_file(SHARD_STATS_FILE)?;
         self.storage.write_root_file(&stats_of(g), &stats)?;
+        // Last: the root names g once every shard that moved keeps it.
         self.storage.write_root_file(ROOT_GENERATIONS, &state_json(&kept, g))
     }
 
     /// The caller's database has durably validated `g`: every tagged generation below `g` goes; their files leave at
-    /// the next garbage collection. Never `g` itself, nor anything above.
+    /// the next garbage collection. Never `g` itself, nor anything above. A shard keeps its floor of the lowest
+    /// generation left, even below `g` (lucivy 4.6): a shard that took no change since is that floor.
     pub fn release_below(&self, g: u64) -> Result<(), String> {
-        let (kept, current) = self.tagged_state()?;
+        let (kept, current, owns) = self.shard_generations()?;
         let (gone, stay): (Vec<u64>, Vec<u64>) = kept.into_iter().partition(|k| *k < g);
-        self.write_shard_state(&stay, current)?;
+        let anchor = stay.first().copied().unwrap_or(current);
+        let mut drop_metas: Vec<(usize, Vec<u64>)> = Vec::new();
+        for (i, shard) in self.shards.iter().enumerate() {
+            let floor = floor_of(&owns[i], anchor);
+            let keep: Vec<u64> = owns[i].iter().copied().filter(|k| *k >= g || Some(*k) == floor).collect();
+            Self::write_shard_own(shard, i, &keep, current)?;
+            drop_metas.push((i, owns[i].iter().copied().filter(|k| !keep.contains(k)).collect()));
+        }
         self.storage.write_root_file(ROOT_GENERATIONS, &state_json(&stay, current))?;
-        for k in gone {
-            for shard in &self.shards {
-                match shard.index.directory().delete(&ld_lucivy::index::tagged_meta_path(k)) {
-                    Ok(()) | Err(DeleteError::FileDoesNotExist(_)) => {}
-                    Err(e) => return Err(format!("meta.{k}.json: {e}")),
-                }
+        for (i, metas) in drop_metas {
+            for k in metas {
+                Self::delete_shard_meta(&self.shards[i], k)?;
             }
+        }
+        for k in gone {
             self.storage.delete_root_file(&stats_of(k))?;
         }
         Ok(())
@@ -130,29 +202,35 @@ impl ShardedHandle {
         shard.reader.reload().map_err(|e| format!("reader: {e}"))
     }
 
-    /// Brings the four shards back to generation `g`, kept on disk: all or nothing. The generations above are
-    /// forgotten, their meta files deleted, their documents gone with their segments.
+    /// Brings the four shards back to generation `g`, kept on disk: all or nothing. Each shard goes back to its floor
+    /// of `g` (lucivy 4.6), untouched if it is already there. The generations above are forgotten, their meta files
+    /// deleted, their documents gone with their segments.
     pub fn revert_to(&self, g: u64) -> Result<(), String> {
         self.ensure_writable_for_tagged()?;
-        let (kept, _) = self.tagged_state()?;
+        let (kept, _, owns) = self.shard_generations()?;
         if !kept.contains(&g) {
             return Err(format!("revert_to({g}): not a kept generation (kept: {kept:?})"));
         }
         let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
         for (i, shard) in self.shards.iter().enumerate() {
             let dir = shard.index.directory();
-            let step = (|| -> Result<Vec<u8>, String> {
+            let step = (|| -> Result<Option<Vec<u8>>, String> {
                 #[cfg(feature = "failpoints")]
                 if fail::eval("tagged::revert_shard", |_| ()).is_some() {
                     return Err(format!("shard_{i}: injected failure"));
                 }
+                let floor = floor_of(&owns[i], g).ok_or_else(|| format!("shard_{i} keeps no generation at or below {g}"))?;
                 let before = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
-                let target = dir.atomic_read(&ld_lucivy::index::tagged_meta_path(g)).map_err(|e| format!("shard_{i}: meta.{g}.json: {e}"))?;
+                let target = dir.atomic_read(&ld_lucivy::index::tagged_meta_path(floor)).map_err(|e| format!("shard_{i}: meta.{floor}.json: {e}"))?;
+                if before == target {
+                    return Ok(None);
+                }
                 Self::set_shard_meta(shard, &target).map_err(|e| format!("shard_{i}: {e}"))?;
-                Ok(before)
+                Ok(Some(before))
             })();
             match step {
-                Ok(before) => done.push((i, before)),
+                Ok(Some(before)) => done.push((i, before)),
+                Ok(None) => {}
                 Err(e) => {
                     // All or nothing: the shards already back go forward again.
                     for (j, before) in done.into_iter().rev() {
@@ -166,11 +244,14 @@ impl ShardedHandle {
         self.storage.write_root_file(SHARD_STATS_FILE, &stats)?;
         *self.router.lock().map_err(|_| "router lock poisoned")? = ShardRouter::from_bytes(&stats)?;
         let (below, above): (Vec<u64>, Vec<u64>) = kept.into_iter().partition(|k| *k <= g);
-        self.write_shard_state(&below, g)?;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let own: Vec<u64> = owns[i].iter().copied().filter(|k| *k <= g).collect();
+            Self::write_shard_own(shard, i, &own, g)?;
+        }
         self.storage.write_root_file(ROOT_GENERATIONS, &state_json(&below, g))?;
         for k in above {
             for shard in &self.shards {
-                let _ = shard.index.directory().delete(&ld_lucivy::index::tagged_meta_path(k));
+                let _ = Self::delete_shard_meta(shard, k);
             }
             self.storage.delete_root_file(&stats_of(k))?;
         }
@@ -232,18 +313,21 @@ impl ShardedHandle {
         Ok(())
     }
 
-    /// The tagged generations on disk, ascending, and the current one. A shard whose `meta.json` names another
-    /// generation than the directory (a revert cut between two shards) is said, by name.
+    /// The tagged generations on disk, ascending, and the current one. A shard whose `meta.json` names a generation
+    /// outside what the directory says (a revert cut between two shards) is said, by name. A shard that took no
+    /// change since its floor of the current generation names that floor (lucivy 4.6), or the current generation
+    /// after a commit that keeps it.
     pub fn tagged_generations(&self) -> Result<(Vec<u64>, u64), String> {
-        let (kept, current) = self.tagged_state()?;
+        let (kept, current, owns) = self.shard_generations()?;
         if kept.is_empty() {
             return Ok((kept, current));
         }
         for (i, shard) in self.shards.iter().enumerate() {
             let at = shard_generation(shard)?;
-            if at != Some(current) {
+            let floor = floor_of(&owns[i], current);
+            if !(floor.is_some() && at >= floor && at <= Some(current)) {
                 return Err(format!(
-                    "shard_{i} is at generation {at:?} and the directory at {current}: a revert was cut — revert_to({current}) or rebuild"
+                    "shard_{i} is at generation {at:?}, its floor of {current} is {floor:?} and the directory at {current}: a revert was cut — revert_to({current}) or rebuild"
                 ));
             }
         }
@@ -283,10 +367,13 @@ impl ShardStorage for GenerationStorage {
         let shard_dir = self.base.join(format!("shard_{shard_id}"));
         let inner = crate::directory::NativeDirectory::open(shard_dir.to_str().unwrap())
             .map_err(|e| format!("cannot open shard_{shard_id} dir: {e}"))?;
-        if !shard_dir.join(ld_lucivy::index::tagged_meta_path(self.g)).exists() {
-            return Err(format!("shard_{shard_id} does not keep generation {}", self.g));
-        }
-        LucivyHandle::open_read_only(GenerationDirectory { inner: Box::new(inner), meta: ld_lucivy::index::tagged_meta_path(self.g) })
+        // The shard at generation g is its meta of the floor of g (lucivy 4.6).
+        let (root_kept, _) = parse_state(&self.read_root_file(ROOT_GENERATIONS)?)?;
+        let own = valid_generations(&ld_lucivy::index::kept_tagged_generations(&inner), &root_kept);
+        let floor = floor_of(&own, self.g)
+            .filter(|f| shard_dir.join(ld_lucivy::index::tagged_meta_path(*f)).exists())
+            .ok_or_else(|| format!("shard_{shard_id} does not keep generation {}", self.g))?;
+        LucivyHandle::open_read_only(GenerationDirectory { inner: Box::new(inner), meta: ld_lucivy::index::tagged_meta_path(floor) })
     }
 
     fn write_root_file(&self, name: &str, _data: &[u8]) -> Result<(), String> {

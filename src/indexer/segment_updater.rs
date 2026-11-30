@@ -38,12 +38,23 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
     info!("save metas");
     // A tagged index (lucivy 4.4) keeps older generations on disk: every meta.json it writes tells an older lucivy
     // to keep out, merges and compactions included.
+    // Since 4.6 a shard that took no change in a tagged commit has no meta of that generation (its floor stands for
+    // it), which an older lucivy cannot read: a min_lucivy older than 4.6.0 is raised. A one-way door: an index a
+    // 4.6 writer touched is no longer opened by an older lucivy.
+    let parse = |v: &str| -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect() };
     let marked;
-    let metas = if metas.index_settings.min_lucivy.is_none()
+    let needs_mark = match metas.index_settings.min_lucivy.as_deref() {
+        None => true,
+        Some(v) => parse(v) < parse(crate::index::TAGGED_FLOORS_SINCE),
+    };
+    let metas = if needs_mark
         && directory.exists(std::path::Path::new(crate::index::TAGGED_GENERATIONS_FILE)).unwrap_or(false)
     {
         let mut m = metas.clone();
-        m.index_settings.min_lucivy = Some(env!("CARGO_PKG_VERSION").to_string());
+        m.index_settings.min_lucivy = Some(match metas.index_settings.min_lucivy {
+            None => env!("CARGO_PKG_VERSION").to_string(),
+            Some(_) => crate::index::TAGGED_FLOORS_SINCE.to_string(),
+        });
         marked = m;
         &marked
     } else {
