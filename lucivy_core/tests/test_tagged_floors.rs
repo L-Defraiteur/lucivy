@@ -159,3 +159,25 @@ fn discard_uncommitted_drops_what_was_not_committed() {
     let index = ShardedHandle::open(dir.path().to_str().unwrap()).unwrap();
     assert_eq!(snapshot(&index), at_2, "reopened at 2");
 }
+
+/// **The tagged generations of a directory, without opening it** (lucivy 4.6, asked by rag3weaver for its open guard):
+/// what `_generations.json` at the root says, written last by `commit_tagged`, so `current` is the last generation
+/// every shard that moved has fully committed. An untagged directory says nothing kept and 0.
+#[test]
+fn the_tagged_generations_of_a_directory_are_read_without_opening_it() {
+    let dir = common::scratch("floors-at-path");
+    let path = dir.path().to_str().unwrap();
+    let index = ShardedHandle::create(path, &config()).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "common alpha" })).unwrap();
+    index.commit().unwrap();
+    assert_eq!(lucivy_core::tagged::tagged_generations_at(path).unwrap(), (vec![], 0), "untagged");
+    index.add_document_json(2, &serde_json::json!({ "content": "common beta" })).unwrap();
+    index.commit_tagged(1).unwrap();
+    index.add_document_json(3, &serde_json::json!({ "content": "common gamma" })).unwrap();
+    index.commit_tagged(2).unwrap();
+    assert_eq!(lucivy_core::tagged::tagged_generations_at(path).unwrap(), (vec![1, 2], 2), "read while the index is open");
+    index.release_below(2).unwrap();
+    assert_eq!(lucivy_core::tagged::tagged_generations_at(path).unwrap(), (vec![2], 2));
+    index.close().unwrap();
+    assert!(lucivy_core::tagged::tagged_generations_at(dir.path().join("absent").to_str().unwrap()).is_err(), "no index there");
+}
