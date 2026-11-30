@@ -179,6 +179,20 @@ pub trait Directory: DirectoryClone + fmt::Debug + Send + Sync + 'static {
     /// The file may or may not previously exist.
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()>;
 
+    /// **Like [`Directory::atomic_write`], without making the write durable**: a reader never observes a partial
+    /// file, but a power loss may lose the write. The caller makes it durable later, through
+    /// [`Directory::persist_pending`] (lucivy 4.5.2: `.managed.json` is rewritten at each new file and made durable
+    /// once per commit, where each rewrite used to be an `fsync`). Defaults to [`Directory::atomic_write`].
+    fn atomic_write_unsynced(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.atomic_write(path, data)
+    }
+
+    /// **Makes durable what this directory deferred** (see [`Directory::atomic_write_unsynced`]). A commit calls it
+    /// before it writes `meta.json`. Nothing by default.
+    fn persist_pending(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Sync the directory.
     ///
     /// This call is required to ensure that newly created files are
