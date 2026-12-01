@@ -253,8 +253,12 @@ fn the_collection_never_deletes_generations_json_written_while_it_runs() {
     let path = dir.path().join(name);
     std::fs::remove_file(&path).unwrap();
     let written = path.clone();
+    // Once: the file is written between the first collection's list and its deletion, as by a commit in between.
+    let once = std::sync::atomic::AtomicBool::new(false);
     fail::cfg_callback("ManagedDirectory::gc_before_delete", move || {
-        std::fs::write(&written, &state).unwrap();
+        if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(&written, &state).unwrap();
+        }
     }).unwrap();
     writer.garbage_collect_files().unwrap();
     fail::remove("ManagedDirectory::gc_before_delete");
