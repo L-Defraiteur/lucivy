@@ -174,10 +174,11 @@ impl SegmentUpdaterShared {
         // dictionary generations and pending pairs, until the caller releases them.
         let directory = self.index.directory();
         // generations.json and meta.<g>.json are written through the managed directory, which registers them: a
-        // file the list does not name is deleted.
-        if directory.exists(std::path::Path::new(crate::index::TAGGED_GENERATIONS_FILE)).unwrap_or(false) {
-            files.insert(std::path::PathBuf::from(crate::index::TAGGED_GENERATIONS_FILE));
-        }
+        // file the list does not name is deleted. generations.json is always living, whether it exists yet or not:
+        // the managed directory registers a file before it creates it, and a collection between the two saw it
+        // managed and absent, so not living, and deleted it once written (1 December 2026). Since 4.6 a shard writes
+        // it once per tagged commit, and lost its own list, its floors with it: "its floor of 1 is None".
+        files.insert(std::path::PathBuf::from(crate::index::TAGGED_GENERATIONS_FILE));
         for g in crate::index::kept_tagged_generations(directory) {
             let path = crate::index::tagged_meta_path(g);
             files.insert(path.clone());
