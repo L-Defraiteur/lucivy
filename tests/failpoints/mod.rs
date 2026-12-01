@@ -230,3 +230,33 @@ fn test_failpoints_documents_accepted_after_a_failed_flush_are_indexed_or_the_co
     }
     Ok(())
 }
+
+/// **The collection never deletes `generations.json` written while it runs** (1 December 2026). The managed directory
+/// registers a file before it creates it: a collection that listed the living files in between saw `generations.json`
+/// managed and absent, so not living, and deleted it once written. Since lucivy 4.6 a shard writes it once per tagged
+/// commit, and lost its list of kept generations ("its floor of 1 is None", `main` red once in CI). The door
+/// `ManagedDirectory::gc_before_delete` writes the file between the list and the deletion, every time.
+#[test]
+fn the_collection_never_deletes_generations_json_written_while_it_runs() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Schema::builder();
+    let text = builder.add_text_field("text", TEXT);
+    let index = Index::create_in_dir(dir.path(), builder.build()).unwrap();
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+    writer.add_document(doc!(text => "a document")).unwrap();
+    writer.commit().unwrap();
+    let name = std::path::Path::new(ld_lucivy::index::TAGGED_GENERATIONS_FILE);
+    let state = br#"{"kept":[1],"current":1}"#.to_vec();
+    // Managed and absent: registered by the managed directory, not yet on disk.
+    index.directory().atomic_write(name, &state).unwrap();
+    let path = dir.path().join(name);
+    std::fs::remove_file(&path).unwrap();
+    let written = path.clone();
+    fail::cfg_callback("ManagedDirectory::gc_before_delete", move || {
+        std::fs::write(&written, &state).unwrap();
+    }).unwrap();
+    writer.garbage_collect_files().unwrap();
+    fail::remove("ManagedDirectory::gc_before_delete");
+    assert!(path.exists(), "the collection deleted generations.json, written while it ran");
+}

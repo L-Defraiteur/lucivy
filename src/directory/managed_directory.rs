@@ -167,6 +167,9 @@ impl ManagedDirectory {
             }
         }
 
+        // Test door: what happens between the list of files to delete and their deletion (a file created then).
+        crate::fail_point!("ManagedDirectory::gc_before_delete");
+
         let mut failed_to_delete_files = vec![];
         let mut deleted_files = vec![];
 
