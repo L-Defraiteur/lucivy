@@ -79,6 +79,19 @@ fn marked_for_floors(meta: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Two metas that differ only by `min_lucivy`: the same content (a revert by 4.6 raises it in the meta it brings
+/// back, not in the kept meta of an older lucivy).
+fn same_content(a: &[u8], b: &[u8]) -> bool {
+    let strip = |bytes: &[u8]| -> Option<serde_json::Value> {
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if let Some(settings) = v.get_mut("index_settings").and_then(|s| s.as_object_mut()) {
+            settings.remove("min_lucivy");
+        }
+        Some(v)
+    };
+    matches!((strip(a), strip(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// **The floor of `g`** among a shard's valid generations: the highest one at or below `g`. The shard's state at
 /// generation `g` is its `meta.<floor>.json` (a shard that took no change since the floor is the same at `g`).
 fn floor_of(valid: &[u64], g: u64) -> Option<u64> {
@@ -141,7 +154,7 @@ impl ShardedHandle {
         let dir = shard.index.directory();
         let now = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
         match dir.atomic_read(&ld_lucivy::index::tagged_meta_path(floor)) {
-            Ok(kept) => Ok(now == kept),
+            Ok(kept) => Ok(now == kept || same_content(&now, &kept)),
             Err(_) => Ok(false),
         }
     }
