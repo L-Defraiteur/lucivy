@@ -28,6 +28,13 @@ one entity: 40 to 650 ms, and 44 to 71 files for the caller to make durable).
 - **`lucivy_core::tagged::tagged_generations_at(path)`**, new: the kept generations and the current one of an index
   directory, without opening it (the root's `_generations.json`, written last by `commit_tagged`). For a caller's open
   guard that must see a directory ahead of its database.
+- **Fix: a writer recreated under an open handle keeps its lock.** `reopen_writer_after` (`revert_to`, deltas,
+  snapshots) dropped the shard's writer, which released `.lucivy-writer.lock`, and created a new one, which took it
+  again. The lock is a `flock`, held by the open file description: a child process forked meanwhile by another thread
+  kept a copy until its `exec`, and the revert failed with "Failed to acquire Lockfile: LockBusy" (seen once in
+  rag3weaver under a loaded test suite; present in 4.5.1). New `IndexWriter::into_held_lock()` stops a writer and keeps
+  its lock, `HeldWriterLock::reopen(&index)` makes the next writer with it. Witness
+  `tests/test_writer_keeps_its_lock.rs` (Linux: a `dup` of the lock's descriptor held across `revert_to`).
 - **Forward compatibility:** an index tagged by 4.5.1 is read by 4.6 bit for bit at every kept generation, reverted,
   reopened, committed and released (`tests/test_tagged_compat_4_5_1.rs`, on an index written by 4.5.1 kept in
   `tests/compat_data/tagged_4_5_1`).
