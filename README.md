@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="lucivy" width="160">
+</p>
+
 # lucivy 4.6.0
 
 [![PyPI](https://img.shields.io/pypi/v/lucivy?label=PyPI&color=blue)](https://pypi.org/project/lucivy/)

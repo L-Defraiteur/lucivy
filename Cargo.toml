@@ -12,6 +12,7 @@ keywords = ["search", "full-text", "bm25", "fuzzy", "fts"]
 edition = "2024"
 rust-version = "1.85"
 exclude = [
+    "assets/",
     "benches/*.json", "benches/*.txt",
     "playground/",
     "bindings/",
