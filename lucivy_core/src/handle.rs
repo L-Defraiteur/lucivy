@@ -169,13 +169,17 @@ fn create_writer(index: &Index) -> Result<IndexWriter, String> {
     // 117-132 ms (median 59-86) — the CPU sum is the same, it just spreads
     // over eight threads instead of waiting on one. Cost: +16 % on disk and
     // 2.5x the files to open.
+    Ok(configure_writer(writer))
+}
+
+/// The merge policy every writer of a handle runs with (see `create_writer`), for a writer made from a held lock too.
+fn configure_writer(writer: IndexWriter) -> IndexWriter {
     let max_merged = max_merged_docs();
     let mut policy = ld_lucivy::indexer::LogMergePolicy::default();
     policy.set_max_docs_before_merge(max_merged);
     policy.set_max_merged_docs(Some(max_merged));
     writer.set_merge_policy(Box::new(policy));
-
-    Ok(writer)
+    writer
 }
 
 impl LucivyHandle {
@@ -312,15 +316,24 @@ impl LucivyHandle {
         change: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let mut guard = self.writer.lock().map_err(|_| "writer lock poisoned".to_string())?;
-        if let Some(writer) = guard.take() {
-            if self.has_uncommitted() {
-                return Err("uncommitted changes: commit before applying a delta".into());
+        // The writer stops, its lock stays held through the change and goes to the new writer: never released and
+        // taken again, which a child process forked meanwhile could block ("LockBusy", lucivy 4.6.1).
+        let held = match guard.take() {
+            Some(writer) => {
+                if self.has_uncommitted() {
+                    *guard = Some(writer);
+                    return Err("uncommitted changes: commit before applying a delta".into());
+                }
+                writer.drain_merges().map_err(|e| format!("drain merges: {e}"))?;
+                Some(writer.into_held_lock().map_err(|e| format!("stop the writer: {e}"))?)
             }
-            writer.drain_merges().map_err(|e| format!("drain merges: {e}"))?;
-            drop(writer);
-        }
+            None => None,
+        };
         change()?;
-        *guard = Some(create_writer(&self.index)?);
+        *guard = Some(match held {
+            Some(held) => configure_writer(held.reopen(&self.index).map_err(|e| format!("cannot create writer: {e}"))?),
+            None => create_writer(&self.index)?,
+        });
         Ok(())
     }
 

@@ -554,6 +554,30 @@ impl<D: Document> IndexWriter<D> {
         Ok(self.committed_opstamp)
     }
 
+    /// **Stops this writer and keeps its lock** (lucivy 4.6.1): the workers and the segment updater stop, the lock on
+    /// the index stays held, in the returned [`HeldWriterLock`], until [`HeldWriterLock::reopen`] gives it to a new
+    /// writer. For a caller that changes the index files with no writer running (a revert, a delta) and then needs a
+    /// writer again: dropping the writer released the lock, and the new one took it again — a `flock`, held by the open
+    /// file description, which a child process forked meanwhile by another thread still held until its `exec`
+    /// ("Failed to acquire Lockfile: LockBusy"). Pending documents are dropped, as by [`IndexWriter::rollback`].
+    pub fn into_held_lock(mut self) -> crate::Result<HeldWriterLock> {
+        let scheduler = crate::actor::scheduler::global_scheduler();
+        for i in 0..self.worker_pool.len() {
+            let (env, rx) = IndexerFlushMsg.into_request();
+            let _ = self.worker_pool.worker(i).send(env);
+            let _ = scheduler.wait(rx, "held_lock_flush");
+        }
+        self.segment_updater.kill();
+        let lock = self
+            ._directory_lock
+            .take()
+            .expect("The IndexWriter does not have any lock. This is a bug, please report.");
+        let options = self.options.clone();
+        // Dropping self sends Shutdown to the idle workers; the lock is no longer in it.
+        drop(self);
+        Ok(HeldWriterLock { lock, options })
+    }
+
     /// Prepares a commit.
     ///
     /// Sends a `Flush` message to each worker thread. Workers finalize their
@@ -862,6 +886,21 @@ impl<D: Document> IndexWriter<D> {
         self.worker_pool
             .send_to(worker, env)
             .map_err(|_| error_in_index_worker_thread("An index writer was killed."))
+    }
+}
+
+/// **The lock of a stopped writer, still held** (see [`IndexWriter::into_held_lock`]): no writer runs, nobody else can
+/// open one, and [`HeldWriterLock::reopen`] makes the next writer with it, never taking the lock again. Dropped, it
+/// releases the lock.
+pub struct HeldWriterLock {
+    lock: DirectoryLock,
+    options: IndexWriterOptions,
+}
+
+impl HeldWriterLock {
+    /// A new writer on `index`, as the index is now on disk, with the lock held and the stopped writer's options.
+    pub fn reopen<D: Document>(self, index: &Index) -> crate::Result<IndexWriter<D>> {
+        IndexWriter::new(index, self.options, self.lock)
     }
 }
 
