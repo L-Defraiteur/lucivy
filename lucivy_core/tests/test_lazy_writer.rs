@@ -79,3 +79,18 @@ fn a_writer_budget_declared_per_index_is_used() {
     let index = ShardedHandle::open(&path).unwrap();
     assert_eq!(count(&index), 1);
 }
+
+#[test]
+fn stored_config_preserves_lazy_writer_and_its_budget() {
+    let input = serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }],
+        "lazy_writer": true, "writer_threads": 1, "writer_heap": 20_000_000,
+        "future_option": "tolerated only when stored"
+    });
+    let config = SchemaConfig::from_stored_json(&serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(config.lazy_writer, Some(true), "stored lazy_writer was discarded");
+    assert_eq!(config.writer_threads, Some(1), "stored writer_threads was discarded");
+    assert_eq!(config.writer_heap, Some(20_000_000), "stored writer_heap was discarded");
+    assert!(serde_json::from_value::<SchemaConfig>(input).is_err(),
+        "user configurations still reject unknown options");
+}
