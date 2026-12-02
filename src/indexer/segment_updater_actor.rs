@@ -222,7 +222,10 @@ impl SegmentUpdaterState {
 
         // A shard dictionary folds the new segments' texts into its next
         // generation first, so that the meta.json this commit writes names it.
+        let __t = std::time::Instant::now();
         super::dictionary_commit::fold_new_texts(&self.shared, self_ref.clone())?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.fold_new_texts {:.1} ms", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
 
         // Phase 1: commit without merges (fast — just save_metas).
         let mut dag = super::commit_dag::build_commit_dag(
@@ -236,22 +239,24 @@ impl SegmentUpdaterState {
         let dag_result = luciole::execute_dag(&mut dag, None)
             .map_err(|e| crate::LucivyError::SystemError(format!("execute DAG: {e}")))?;
 
-        if crate::diag::is_verbose() {
-            eprintln!("{}", dag_result.display_summary());
-        }
-
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.commit_dag {:.1} ms\n{}", __t.elapsed().as_secs_f64()*1e3, dag_result.display_summary()); }
+        let __t = std::time::Instant::now();
         // The meta.json is written: the dictionary pairs it no longer names
         // are consumed.
         super::dictionary_commit::delete_consumed_pairs(&self.shared)?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.delete_consumed_pairs {:.1} ms", __t.elapsed().as_secs_f64()*1e3); }
 
         self.shared.event_bus.emit(IndexEvent::CommitCompleted {
             opstamp,
             duration: start.elapsed(),
         });
 
+        let __t = std::time::Instant::now();
+        let mut __started = false;
         if let Some(self_ref) = self_ref {
-            self.policy_merges(opstamp, None, self_ref)?;
+            __started = self.policy_merges(opstamp, None, self_ref)?;
         }
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.policy_merges {:.1} ms (merge started={})", __t.elapsed().as_secs_f64()*1e3, __started); }
 
         Ok(opstamp)
     }

@@ -682,7 +682,13 @@ impl<D: Document> IndexWriter<D> {
     /// Commit returns the `opstamp` of the last document
     /// that made it in the commit.
     pub fn commit(&mut self) -> crate::Result<Opstamp> {
-        self.prepare_commit()?.commit()
+        let __t = std::time::Instant::now();
+        let prepared = self.prepare_commit()?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.prepare_commit {:.1} ms", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
+        let r = prepared.commit();
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] shard.updater_commit {:.1} ms", __t.elapsed().as_secs_f64()*1e3); }
+        r
     }
 
     /// Fast commit: persist data but skip suffix FST rebuild for merged segments.

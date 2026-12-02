@@ -990,6 +990,8 @@ impl luciole::Actor for ShardActor {
                 // the writes that did apply uncommitted in this shard while
                 // the other shards commit theirs.
                 let lost = self.take_lost_report();
+                __commit_mark(self.shard_id, "start", true);
+                __scatter_mark(&format!("shard{}_received", self.shard_id), false);
                 ctx.set_activity(format!("commit_drain shard_{}", self.shard_id));
                 // Step 1: Drain indexers — all pending DocsMsg processed first.
                 // FIFO guarantee: DrainMsg is behind all DocsMsg in the queue.
@@ -1030,6 +1032,7 @@ impl luciole::Actor for ShardActor {
                 );
             }
             ShardMsg::IndexersDrained { fast, reply } => {
+                __commit_mark(self.shard_id, "a_drained", false);
                 ctx.set_activity(format!("commit_flush shard_{}", self.shard_id));
                 // Step 2: All DocsMsg processed. Now flush indexers.
                 // The guard is dropped at the end of this block, before the
@@ -1073,6 +1076,7 @@ impl luciole::Actor for ShardActor {
                 );
             }
             ShardMsg::FlushDone { results, fast, reply } => {
+                __commit_mark(self.shard_id, "b_flushed", false);
                 ctx.set_activity(format!("commit_finalize shard_{}", self.shard_id));
                 // Step 3: Finalize + commit on a task thread (heavy work:
                 // finalize_flush_and_prepare, execute_dag, reader reload).
@@ -1083,11 +1087,13 @@ impl luciole::Actor for ShardActor {
                 scheduler.task_pipe_to(
                     Priority::High,
                     move || -> Result<(), String> {
+                        __commit_mark(shard_id, "c_task_started", false);
                         let mut guard = handle.writer.lock()
                             .map_err(|_| "lock poisoned".to_string())?;
                         if let Some(ref mut writer) = *guard {
                             let mut prepared = writer.finalize_flush_and_prepare(results)
                                 .map_err(|e| format!("finalize shard_{shard_id}: {e}"))?;
+                            __commit_mark(shard_id, "d_finalized", false);
                             if let Some(payload) = handle.next_payload.lock().map_err(|_| "payload lock poisoned")?.take() {
                                 prepared.set_payload(&payload);
                             }
@@ -1099,9 +1105,11 @@ impl luciole::Actor for ShardActor {
                                     .map_err(|e| format!("commit shard_{shard_id}: {e}"))?;
                             }
                         }
+                        __commit_mark(shard_id, "e_committed", false);
                         handle.mark_committed();
                         handle.reader.reload()
                             .map_err(|e| format!("reload shard_{shard_id}: {e}"))?;
+                        __commit_mark(shard_id, "f_reloaded", false);
                         Ok(())
                     },
                     self.self_ref.as_ref().unwrap(),
@@ -1110,6 +1118,8 @@ impl luciole::Actor for ShardActor {
                 );
             }
             ShardMsg::CommitDone { result, reply } => {
+                __commit_mark(self.shard_id, "g_done", false);
+                __scatter_mark(&format!("shard{}_done", self.shard_id), false);
                 ctx.set_activity(format!("commit_done shard_{}", self.shard_id));
                 // Step 4: Forward result to the original caller.
                 reply.send(Self::commit_result(result, self.lost_report.take()));
@@ -1628,6 +1638,21 @@ impl Ord for ScoredEntry {
 /// Search is dispatched to N persistent `ShardSearchActor` instances via the
 /// global scheduler. In multi-threaded mode, all shards are searched in parallel.
 /// In WASM single-threaded mode, the scheduler processes them cooperatively.
+static __COMMIT_T0: std::sync::Mutex<[Option<std::time::Instant>; 64]> = std::sync::Mutex::new([None; 64]);
+static __SCATTER_T0: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+fn __scatter_mark(what: &str, set: bool) {
+    if std::env::var("LUCIVY_COMMIT_TIMING").is_err() { return; }
+    let mut g = __SCATTER_T0.lock().unwrap();
+    if set { *g = Some(std::time::Instant::now()); return; }
+    if let Some(t) = *g { eprintln!("[timing] since_scatter.{} {:.1} ms", what, t.elapsed().as_secs_f64()*1e3); }
+}
+fn __commit_mark(shard: usize, phase: &str, start: bool) {
+    if std::env::var("LUCIVY_COMMIT_TIMING").is_err() { return; }
+    let mut g = __COMMIT_T0.lock().unwrap();
+    if start { g[shard % 64] = Some(std::time::Instant::now()); return; }
+    if let Some(t) = g[shard % 64] { eprintln!("[timing] shard{}.{} {:.1} ms", shard, phase, t.elapsed().as_secs_f64()*1e3); }
+}
+
 pub struct ShardedHandle {
     pub(crate) shards: Vec<Arc<LucivyHandle>>,
     /// Pool of typed shard actors (key-routed by shard_id).
@@ -3030,8 +3055,11 @@ impl ShardedHandle {
     pub(crate) fn commit_inner(&self) -> Result<(), String> {
         self.ensure_open()?;
         self.ensure_writable()?;
+        let __t = std::time::Instant::now();
         self.drain_pipeline();
-
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "inner.drain", __t.elapsed().as_secs_f64()*1e3); }
+        __scatter_mark("set", true);
+        let __t = std::time::Instant::now();
         // Scatter commit to all shards in parallel.
         let results: Vec<Result<(), String>> = self.shard_pool.scatter(
             |r| ShardMsg::Commit { fast: false, reply: r },
@@ -3041,9 +3069,14 @@ impl ShardedHandle {
             result.map_err(|e| format!("commit shard_{i}: {e}"))?;
         }
 
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "inner.shard_commits", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
         for shard in self.shards.iter() {
             let _ = shard.reader.reload();
         }
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "inner.reader_reload", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
+        let __deletes = self.has_deletes.load(Ordering::Relaxed);
 
         let mut router = self.router.lock().map_err(|_| "router lock poisoned")?;
 
@@ -3078,8 +3111,11 @@ impl ShardedHandle {
         }
 
         // Persist router state.
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] inner.router_resync {:.1} ms (deletes={})", __t.elapsed().as_secs_f64()*1e3, __deletes); }
+        let __t = std::time::Instant::now();
         let stats_bytes = router.to_bytes();
         self.storage.write_root_file(SHARD_STATS_FILE, &stats_bytes)?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "inner.stats_write", __t.elapsed().as_secs_f64()*1e3); }
 
         Ok(())
     }

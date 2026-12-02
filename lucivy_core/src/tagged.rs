@@ -69,12 +69,15 @@ impl ShardedHandle {
     /// Commits every shard as generation `g`, strictly above the current one. The tagged generations from the last
     /// released one up stay on disk until `release_below`.
     pub fn commit_tagged(&self, g: u64) -> Result<(), String> {
+        let __t = std::time::Instant::now();
         let (mut kept, current) = self.tagged_state()?;
         if g <= current && !kept.is_empty() {
             return Err(format!("commit_tagged({g}): the index is at generation {current}, a tagged commit goes above it"));
         }
         // The shards are marked tagged before their commit, so that its meta.json already says min_lucivy.
         self.write_shard_state(&kept, current)?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "tagged.state_before", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
         for shard in &self.shards {
             *shard.next_payload.lock().map_err(|_| "payload lock poisoned")? = Some(format!("{PAYLOAD_PREFIX}{g}"));
         }
@@ -83,13 +86,19 @@ impl ShardedHandle {
             shard.next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
         }
         committed?;
-        // generations.json names g before meta.<g>.json is written: a merge that collects in between keeps it.
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "tagged.commit_inner", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
         kept.push(g);
         self.write_shard_state(&kept, g)?;
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "tagged.state_after", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
+        let mut __fold = std::time::Duration::ZERO;
         for (i, shard) in self.shards.iter().enumerate() {
             // The dictionary fold rewrites meta.json in the background after a commit: the copy waits for it, and
             // takes a meta.json that says generation g, never an earlier one.
+            let __f = std::time::Instant::now();
             shard.index.dictionary_fold().wait_settled();
+            __fold += __f.elapsed();
             if shard_generation(shard)? != Some(g) {
                 return Err(format!("commit_tagged({g}): shard_{i}'s meta.json does not say generation {g} after its commit"));
             }
@@ -97,9 +106,14 @@ impl ShardedHandle {
             let meta = dir.atomic_read(Path::new("meta.json")).map_err(|e| format!("shard_{i}: meta.json: {e}"))?;
             dir.atomic_write(&ld_lucivy::index::tagged_meta_path(g), &meta).map_err(|e| format!("shard_{i}: meta.{g}.json: {e}"))?;
         }
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] tagged.fold_wait {:.1} ms", __fold.as_secs_f64()*1e3); }
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "tagged.fold_and_meta_g", __t.elapsed().as_secs_f64()*1e3); }
+        let __t = std::time::Instant::now();
         let stats = self.storage.read_root_file(SHARD_STATS_FILE)?;
         self.storage.write_root_file(&stats_of(g), &stats)?;
-        self.storage.write_root_file(ROOT_GENERATIONS, &state_json(&kept, g))
+        let __r = self.storage.write_root_file(ROOT_GENERATIONS, &state_json(&kept, g));
+        if std::env::var("LUCIVY_COMMIT_TIMING").is_ok() { eprintln!("[timing] {} {:.1} ms", "tagged.root_files", __t.elapsed().as_secs_f64()*1e3); }
+        __r
     }
 
     /// The caller's database has durably validated `g`: every tagged generation below `g` goes; their files leave at
