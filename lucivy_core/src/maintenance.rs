@@ -92,6 +92,7 @@ impl ShardedHandle {
         let mut texts = (0u64, 0u64);
         for shard in 0..self.num_shards() {
             let handle = self.shard(shard).ok_or_else(|| format!("shard_{shard} missing"))?;
+            handle.ensure_writer()?;
             let mut guard = handle.writer.lock().map_err(|_| "writer lock poisoned")?;
             if handle.has_uncommitted() {
                 return Err(format!("shard_{shard}: uncommitted documents — commit before compacting the dictionary"));

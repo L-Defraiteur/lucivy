@@ -967,6 +967,9 @@ impl luciole::Actor for ShardActor {
             }
             ShardMsg::Insert { doc, pre_tokenized } => {
                 let handle = Arc::clone(&self.handle);
+                if let Err(e) = handle.ensure_writer() {
+                    self.lost.push(format!("shard_{}: the writer could not be made ({e})", self.shard_id));
+                }
                 let mut guard = handle.writer.lock().unwrap();
                 match guard.as_mut() {
                     Some(writer) => {
@@ -994,6 +997,12 @@ impl luciole::Actor for ShardActor {
                 // Step 1: Drain indexers — all pending DocsMsg processed first.
                 // FIFO guarantee: DrainMsg is behind all DocsMsg in the queue.
                 // When all indexers ACK, we know no documents are still being indexed.
+                // A lazy writer is made by the commit too: a tagged commit names a generation in every shard it
+                // commits, written or not (lucivy 4.6.1).
+                if let Err(e) = self.handle.ensure_writer() {
+                    reply.send(Self::commit_result(Err(format!("shard_{}: the writer could not be made: {e}", self.shard_id)), lost));
+                    return ActorStatus::Continue;
+                }
                 let drain_rxs = {
                     let mut guard = self.handle.writer.lock().unwrap();
                     match guard.as_mut() {
@@ -1118,6 +1127,9 @@ impl luciole::Actor for ShardActor {
             }
             ShardMsg::Delete { term } => {
                 let handle = Arc::clone(&self.handle);
+                if let Err(e) = handle.ensure_writer() {
+                    self.lost.push(format!("shard_{}: the writer could not be made ({e})", self.shard_id));
+                }
                 let mut guard = handle.writer.lock().unwrap();
                 match guard.as_mut() {
                     Some(writer) => {
@@ -1400,6 +1412,7 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
                 (None, None)
             };
 
+            let _ = handle.ensure_writer();
             let result = match doc {
                 Some(doc) => {
                     let mut guard = handle.writer.lock().unwrap();
@@ -1444,6 +1457,7 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
             // outside any actor handler.
             let scheduler = global_scheduler();
             let rx = scheduler.submit_task(Priority::Critical, move || -> Result<(), String> {
+                handle.ensure_writer()?;
                 let mut guard = handle.writer.lock().map_err(|_| "lock poisoned")?;
                 if let Some(ref mut writer) = *guard {
                     if fast {
@@ -1472,6 +1486,7 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
 
             let term = local.and_then(|l| l.downcast::<Term>().ok()).map(|t| *t);
 
+            let _ = handle.ensure_writer();
             let result = match term {
                 Some(term) => {
                     let mut guard = handle.writer.lock().unwrap();
@@ -2998,6 +3013,7 @@ impl ShardedHandle {
             let mut stalls = 0;
             for _round in 0..12 {
                 {
+                    shard.ensure_writer()?;
                     let mut guard = shard.writer.lock().map_err(|_| "writer lock poisoned")?;
                     if let Some(ref mut writer) = *guard {
                         writer.compact(max_docs).map_err(|e| format!("compact shard_{i}: {e}"))?;
@@ -3134,6 +3150,7 @@ impl ShardedHandle {
 
         // Commit each shard directly (no actor messages).
         for (i, shard) in self.shards.iter().enumerate() {
+            shard.ensure_writer()?;
             let mut guard = shard.writer.lock().map_err(|_| format!("shard_{i} writer lock poisoned"))?;
             let writer = guard.as_mut().ok_or_else(|| format!("shard_{i} writer closed"))?;
             writer.commit().map_err(|e| format!("commit shard_{i}: {e}"))?;

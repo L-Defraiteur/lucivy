@@ -44,6 +44,10 @@ pub struct LucivyHandle {
     pub config: Option<SchemaConfig>,
     /// True if there are uncommitted changes (add/remove/update without commit).
     pub has_uncommitted: AtomicBool,
+    /// The writer is made at the first write or commit (`SchemaConfig::lazy_writer`, lucivy 4.6.1).
+    lazy_writer: bool,
+    /// Closed, or opened read-only: no writer is ever made again.
+    writer_closed: AtomicBool,
     /// **This shard's writer took a change** since the last commit (lucivy 4.6): set by the shard actor when it adds
     /// or deletes, unlike `has_uncommitted`, which a sharded index sets on every shard before the router picks one.
     /// A tagged commit leaves the shards without it untouched.
@@ -103,15 +107,18 @@ pub fn max_merged_docs() -> usize {
 /// Create an IndexWriter with a thread count appropriate for the target.
 /// On WASM, limit to 1 thread to avoid exhausting the emscripten pthread pool.
 /// Configures the merge policy with a bounded max_docs_before_merge.
-fn create_writer(index: &Index) -> Result<IndexWriter, String> {
+fn create_writer(index: &Index, config: Option<&SchemaConfig>) -> Result<IndexWriter, String> {
     // Diagnostic knobs: reproduce another target's writer shape natively
     // (`LUCIVY_WRITER_HEAP=15000000 LUCIVY_WRITER_THREADS=1` is the WASM one).
+    // The budget the index declares (lucivy 4.6.1), under the diagnostic knobs.
     let heap_set = std::env::var("LUCIVY_WRITER_HEAP")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok());
+        .and_then(|v| v.parse::<usize>().ok())
+        .or(config.and_then(|c| c.writer_heap));
     let threads: Option<usize> = std::env::var("LUCIVY_WRITER_THREADS")
         .ok()
-        .and_then(|v| v.parse().ok());
+        .and_then(|v| v.parse().ok())
+        .or(config.and_then(|c| c.writer_threads));
     // The heap is a total, split between the writer's threads, and each share
     // has a floor the engine enforces. Asking for more threads without also
     // raising the heap therefore produces an invalid writer — "the memory arena
@@ -208,7 +215,8 @@ impl LucivyHandle {
 
         configure_tokenizers(&index, config);
 
-        let writer = create_writer(&index)?;
+        let lazy_writer = config.lazy_writer.unwrap_or(false);
+        let writer = if lazy_writer { None } else { Some(create_writer(&index, Some(config))?) };
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -217,12 +225,14 @@ impl LucivyHandle {
 
         Ok(Self {
             index,
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(writer),
             reader,
             schema,
             field_map,
             config: Some(config.clone()),
             has_uncommitted: AtomicBool::new(false),
+            lazy_writer,
+            writer_closed: AtomicBool::new(false),
             written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
@@ -259,7 +269,8 @@ impl LucivyHandle {
             .map(|(field, entry)| (entry.name().to_string(), field))
             .collect();
 
-        let writer = create_writer(&index)?;
+        let lazy_writer = config.as_ref().and_then(|c| c.lazy_writer).unwrap_or(false);
+        let writer = if lazy_writer { None } else { Some(create_writer(&index, config.as_ref())?) };
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -268,15 +279,30 @@ impl LucivyHandle {
 
         Ok(Self {
             index,
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(writer),
             reader,
             schema,
             field_map,
             config,
             has_uncommitted: AtomicBool::new(false),
+            lazy_writer,
+            writer_closed: AtomicBool::new(false),
             written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
+    }
+
+    /// **Makes the writer if it is lazy and not born yet** (`SchemaConfig::lazy_writer`, lucivy 4.6.1): called before
+    /// every write and commit. Nothing for an eager writer, a closed handle or a read-only one.
+    pub fn ensure_writer(&self) -> Result<(), String> {
+        if !self.lazy_writer || self.writer_closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self.writer.lock().map_err(|_| "writer lock poisoned".to_string())?;
+        if guard.is_none() && !self.writer_closed.load(Ordering::Acquire) {
+            *guard = Some(create_writer(&self.index, self.config.as_ref())?);
+        }
+        Ok(())
     }
 
     /// Mark that there are uncommitted changes.
@@ -332,7 +358,11 @@ impl LucivyHandle {
         change()?;
         *guard = Some(match held {
             Some(held) => configure_writer(held.reopen(&self.index).map_err(|e| format!("cannot create writer: {e}"))?),
-            None => create_writer(&self.index)?,
+            // A lazy writer not born yet stays unborn: the next write makes it.
+            None if self.lazy_writer => {
+                return Ok(());
+            }
+            None => create_writer(&self.index, self.config.as_ref())?,
         });
         Ok(())
     }
@@ -361,6 +391,8 @@ impl LucivyHandle {
             field_map,
             config,
             has_uncommitted: AtomicBool::new(false),
+            lazy_writer: false,
+            writer_closed: AtomicBool::new(true),
             written: AtomicBool::new(false),
             next_payload: Mutex::new(None),
         })
@@ -370,6 +402,8 @@ impl LucivyHandle {
     /// After close, the index files remain on disk but the handle cannot write anymore.
     pub fn close(&self) -> Result<(), String> {
         let mut guard = self.writer.lock().map_err(|_| "writer lock poisoned".to_string())?;
+        // A lazy writer is never made after this.
+        self.writer_closed.store(true, Ordering::Release);
         if let Some(mut writer) = guard.take() {
             if self.has_uncommitted() {
                 writer.commit().map_err(|e| format!("commit on close: {e}"))?;
