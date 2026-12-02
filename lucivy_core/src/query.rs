@@ -81,6 +81,21 @@ pub struct SchemaConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dictionary_wait: Option<bool>,
+    /// **The writer is born at the first write or commit** (lucivy 4.6.1), not at the opening: an index only read
+    /// holds no writer, no writer lock, no indexing workers. For a host that keeps many bases open. Default `false`.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lazy_writer: Option<bool>,
+    /// **The writer's indexing threads**, declared per index (lucivy 4.6.1). Default: the machine's parallelism (1 on
+    /// wasm32). `LUCIVY_WRITER_THREADS`, a diagnostic knob, wins over it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_threads: Option<usize>,
+    /// **The writer's memory budget in bytes, in total** (split between its threads), declared per index (lucivy
+    /// 4.6.1). Default: 25 MB per thread natively, 15 MB on wasm32. `LUCIVY_WRITER_HEAP` wins over it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_heap: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,7 +208,7 @@ impl SchemaConfig {
             .map_err(|e| format!("invalid config JSON: {e}"))?;
         let known = ["fields", "tokenizer", "shards", "df_threshold",
                      "balance_weight", "sfx", "sfx_version", "shared_dictionary", "derived_in_ram",
-                     "positions"];
+                     "positions", "lazy_writer", "writer_threads", "writer_heap"];
         let known_field = ["name", "type", "stored", "indexed", "fast"];
         if let Some(obj) = v.as_object_mut() {
             obj.retain(|k, _| known.contains(&k.as_str()));
