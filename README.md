@@ -31,6 +31,17 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### Unreleased: writer lifecycle and per-index budgets
+
+Rust `SchemaConfig` accepts `lazy_writer`, `writer_threads` and `writer_heap`.
+For example, `"lazy_writer": true, "writer_threads": 1, "writer_heap": 20000000`
+defers the writer and its lock until the first write or commit, with one writer
+thread and a total heap budget of 20,000,000 bytes per shard. The settings are
+stored with the index and retained on reopening. Without these options, the
+existing writer defaults apply. `LUCIVY_WRITER_THREADS` and `LUCIVY_WRITER_HEAP`
+remain diagnostic overrides. This is unreleased; the published version below
+is unchanged.
+
 ### What's new in 4.6.0
 
 - **A tagged commit writes nothing in a shard that took no change.** A one-document `commit_tagged` used to commit
