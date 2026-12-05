@@ -217,7 +217,9 @@ impl CacheTable {
 /// `lookup_cache_min_slots` and `lookup_cache_max_slots` (`IndexSettings`); powers of two, rounded up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LookupCacheBounds {
+    /// The first size of the table, in slots.
     pub min_slots: usize,
+    /// The size the table never grows past, in slots.
     pub max_slots: usize,
 }
 
