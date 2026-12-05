@@ -16,7 +16,7 @@ use crate::directory::error::OpenReadError;
 use crate::directory::MmapDirectory;
 use crate::directory::{Directory, ManagedDirectory, RamDirectory, INDEX_WRITER_LOCK};
 use crate::error::{DataCorruption, LucivyError};
-use crate::suffix_fst::dictionary::SfxDictionary;
+use crate::suffix_fst::dictionary::{LookupCacheBounds, SfxDictionary};
 use crate::index::{IndexMeta, SegmentId, SegmentMeta, SegmentMetaInventory};
 use crate::indexer::index_writer::{
     IndexWriterOptions, MAX_NUM_THREAD, MEMORY_BUDGET_NUM_BYTES_MIN,
@@ -429,11 +429,11 @@ impl Index {
     ) -> Index {
         let schema = metas.schema.clone();
         let sfx_dictionary = match &metas.sfx_dictionary {
-            Some(d) => Some(Arc::new(SfxDictionary::open(&directory, d, None))),
+            Some(d) => Some(Arc::new(SfxDictionary::open_with(&directory, d, None, LookupCacheBounds::from_settings(&metas.index_settings)))),
             // A dictionary index that has committed nothing yet: an empty
             // dictionary the indexers mint their first ids on.
             None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
-                Some(Arc::new(SfxDictionary::empty())),
+                Some(Arc::new(SfxDictionary::empty_with(LookupCacheBounds::from_settings(&metas.index_settings)))),
             None => None,
         };
         Index {
@@ -473,9 +473,9 @@ impl Index {
     pub fn reload_sfx_dictionary(&self) -> crate::Result<()> {
         let metas = self.load_metas()?;
         let dictionary = match &metas.sfx_dictionary {
-            Some(d) => Some(Arc::new(SfxDictionary::open(self.directory(), d, None))),
+            Some(d) => Some(Arc::new(SfxDictionary::open_with(self.directory(), d, None, LookupCacheBounds::from_settings(&metas.index_settings)))),
             None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
-                Some(Arc::new(SfxDictionary::empty())),
+                Some(Arc::new(SfxDictionary::empty_with(LookupCacheBounds::from_settings(&metas.index_settings)))),
             None => None,
         };
         self.set_sfx_dictionary(dictionary);
@@ -519,7 +519,7 @@ impl Index {
         if held.as_ref().is_some_and(|d| d.meta().next_generation > wanted.next_generation) {
             return;
         }
-        self.set_sfx_dictionary(Some(Arc::new(SfxDictionary::open(&self.directory, wanted, held.as_deref()))));
+        self.set_sfx_dictionary(Some(Arc::new(SfxDictionary::open_with(&self.directory, wanted, held.as_deref(), LookupCacheBounds::from_settings(&self.settings)))));
     }
 
     /// The state of the shard dictionary's background fold.

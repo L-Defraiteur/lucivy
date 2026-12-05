@@ -32,6 +32,8 @@ fn every_field_of_the_schema_config_survives_the_stored_round_trip() {
         lazy_writer: Some(true),
         writer_threads: Some(2),
         writer_heap: Some(40_000_000),
+        lookup_cache_min_slots: Some(1024),
+        lookup_cache_max_slots: Some(65_536),
     };
     let stored = serde_json::to_vec(&config).unwrap();
     let back = SchemaConfig::from_stored_json(&stored).unwrap();

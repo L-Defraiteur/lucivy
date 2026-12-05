@@ -208,6 +208,8 @@ impl LucivyHandle {
             derived_in_ram: config.derived_in_ram.unwrap_or(false),
             positions: config.positions.unwrap_or(true),
             dictionary_wait: config.dictionary_wait.unwrap_or(true),
+            lookup_cache_min_slots: config.lookup_cache_min_slots,
+            lookup_cache_max_slots: config.lookup_cache_max_slots,
             ..IndexSettings::default()
         };
         let index = Index::create(dir, schema.clone(), settings)

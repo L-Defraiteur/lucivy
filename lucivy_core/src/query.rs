@@ -96,6 +96,16 @@ pub struct SchemaConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer_heap: Option<usize>,
+    /// **The lookup cache of the shard dictionary** (lucivy 4.6.2): its first size and its ceiling, in slots of
+    /// 16 bytes, rounded up to powers of two. It starts at the first size (or twice the texts of a written index)
+    /// and doubles as it fills. Defaults 4 096 and 2²² (64 MB); a host holding many bases lowers the ceiling.
+    /// Fixed at creation.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_min_slots: Option<u32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_max_slots: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -163,6 +173,11 @@ impl SchemaConfig {
             }
             _ => {}
         }
+        if let (Some(min), Some(max)) = (self.lookup_cache_min_slots, self.lookup_cache_max_slots) {
+            if min > max {
+                return Err(format!("lookup_cache_min_slots ({min}) is above lookup_cache_max_slots ({max})"));
+            }
+        }
         if self.positions == Some(false) {
             if self.derived_in_ram == Some(true) {
                 return Err("positions: false leaves nothing for derived_in_ram to rebuild: choose one".into());
@@ -208,7 +223,8 @@ impl SchemaConfig {
             .map_err(|e| format!("invalid config JSON: {e}"))?;
         let known = ["fields", "tokenizer", "shards", "df_threshold",
                      "balance_weight", "sfx", "sfx_version", "shared_dictionary", "derived_in_ram",
-                     "positions", "dictionary_wait", "lazy_writer", "writer_threads", "writer_heap"];
+                     "positions", "dictionary_wait", "lazy_writer", "writer_threads", "writer_heap",
+                     "lookup_cache_min_slots", "lookup_cache_max_slots"];
         let known_field = ["name", "type", "stored", "indexed", "fast"];
         if let Some(obj) = v.as_object_mut() {
             obj.retain(|k, _| known.contains(&k.as_str()));

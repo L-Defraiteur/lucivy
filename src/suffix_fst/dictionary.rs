@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::dictionary_bloom::ScalableBloom;
@@ -153,8 +153,14 @@ pub type DictionarySlot = Arc<std::sync::RwLock<Option<Arc<SfxDictionary>>>>;
 /// threads still walked); the shared one locked with mutexes, measured on
 /// 6 September, cost in waiting what it saved in walks.
 pub struct LookupCache {
-    keys: Vec<AtomicU64>,
-    ids: Vec<AtomicU64>,
+    /// The live table, replaced by one twice its size as it fills.
+    table: arc_swap::ArcSwap<CacheTable>,
+    /// The ceiling `table` never grows past (`LookupCacheBounds::max_slots`).
+    max_slots: usize,
+    /// Slots of the live table taken while empty: half of them full, it doubles.
+    filled: AtomicUsize,
+    /// One grower at a time; the others go on with the table they hold.
+    growing: Mutex<()>,
     /// Lookups answered by a slot (verified or not).
     pub hits: AtomicU64,
     /// Lookups with no slot for the hash.
@@ -164,44 +170,141 @@ pub struct LookupCache {
     pub unverified: AtomicU64,
 }
 
-/// Slots of the shared cache: 16 bytes each — 64 MB per index natively
-/// (the pages are touched as they fill), 4 MB in the browser.
-pub const LOOKUP_CACHE_SLOTS: usize = if cfg!(target_arch = "wasm32") { 1 << 18 } else { 1 << 22 };
+/// One table of the cache: `(hash, id)` pairs, two slots per hash.
+struct CacheTable {
+    keys: Box<[AtomicU64]>,
+    ids: Box<[AtomicU64]>,
+}
+
+impl CacheTable {
+    fn new(slots: usize) -> Self {
+        Self {
+            keys: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            ids: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    fn slots(&self, key_hash: u64) -> (usize, usize, u64) {
+        let h = if key_hash == 0 { 1 } else { key_hash };
+        let i = (h as usize) & (self.len() - 1);
+        (i, i ^ 1, h)
+    }
+
+    /// Store `id` under `h` (already non-zero); whether it took an empty slot.
+    #[inline]
+    fn insert(&self, h: u64, id: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (a, b, h) = self.slots(h);
+        // An empty slot first, else the first of the pair.
+        let ka = self.keys[a].load(Relaxed);
+        let (i, was_empty) = if ka == 0 { (a, true) } else if ka == h { (a, false) }
+            else if self.keys[b].load(Relaxed) == 0 { (b, true) } else { (a, false) };
+        self.ids[i].store(id, Relaxed);
+        self.keys[i].store(h, Relaxed);
+        was_empty
+    }
+}
+
+/// **The size of the lookup cache** (lucivy 4.6.2, 5 December 2026): the table starts at `min_slots`, or at twice
+/// the texts the dictionary already holds when it opens a written index, and doubles each time half of it is
+/// taken, up to `max_slots`. 16 bytes a slot. The fixed 2²² slots it had before (64 MB per index) were sized for
+/// the whole kernel; a small base paid ~30 MiB of them at its first write. Declared per index with
+/// `lookup_cache_min_slots` and `lookup_cache_max_slots` (`IndexSettings`); powers of two, rounded up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupCacheBounds {
+    pub min_slots: usize,
+    pub max_slots: usize,
+}
+
+/// Default first size: 4 096 slots, 64 KB.
+pub const LOOKUP_CACHE_MIN_SLOTS: usize = 1 << 12;
+/// Default ceiling: 2²² slots natively (64 MB, the former fixed size, measured on the whole kernel), 2¹⁸ in the
+/// browser (4 MB).
+pub const LOOKUP_CACHE_MAX_SLOTS: usize = if cfg!(target_arch = "wasm32") { 1 << 18 } else { 1 << 22 };
+
+impl Default for LookupCacheBounds {
+    fn default() -> Self {
+        Self { min_slots: LOOKUP_CACHE_MIN_SLOTS, max_slots: LOOKUP_CACHE_MAX_SLOTS }
+    }
+}
+
+impl LookupCacheBounds {
+    /// The bounds an index declares, the defaults for what it leaves out; rounded up to powers of two, at least two
+    /// slots (a pair), and the first size never above the ceiling.
+    pub fn from_settings(settings: &crate::index::IndexSettings) -> Self {
+        let pow2 = |n: usize| n.max(2).next_power_of_two();
+        let max_slots = pow2(settings.lookup_cache_max_slots.map_or(LOOKUP_CACHE_MAX_SLOTS, |n| n as usize));
+        let min_slots = pow2(settings.lookup_cache_min_slots.map_or(LOOKUP_CACHE_MIN_SLOTS, |n| n as usize)).min(max_slots);
+        Self { min_slots, max_slots }
+    }
+
+    /// The first size for a dictionary that holds `texts` already: twice them, within the bounds.
+    fn first_slots(&self, texts: u64) -> usize {
+        let wanted = usize::try_from(texts.saturating_mul(2)).unwrap_or(usize::MAX).max(2);
+        wanted.checked_next_power_of_two().unwrap_or(self.max_slots).clamp(self.min_slots, self.max_slots)
+    }
+}
 
 impl Default for LookupCache {
     fn default() -> Self {
-        Self::new()
+        Self::new(LookupCacheBounds::default(), 0)
     }
 }
 
 impl LookupCache {
-    /// An empty table of `LOOKUP_CACHE_SLOTS` slots.
-    pub fn new() -> Self {
+    /// An empty cache for a dictionary holding `texts` already (`LookupCacheBounds`).
+    pub fn new(bounds: LookupCacheBounds, texts: u64) -> Self {
         Self {
-            keys: (0..LOOKUP_CACHE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
-            ids: (0..LOOKUP_CACHE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            table: arc_swap::ArcSwap::from_pointee(CacheTable::new(bounds.first_slots(texts))),
+            max_slots: bounds.max_slots,
+            filled: AtomicUsize::new(0),
+            growing: Mutex::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             unverified: AtomicU64::new(0),
         }
     }
 
-    #[inline]
-    fn slots(key_hash: u64) -> (usize, usize, u64) {
-        let h = if key_hash == 0 { 1 } else { key_hash };
-        let i = (h as usize) & (LOOKUP_CACHE_SLOTS - 1);
-        (i, i ^ 1, h)
+    /// Slots of the live table.
+    pub fn slots(&self) -> usize {
+        self.table.load().len()
+    }
+
+    /// Half of `full` taken: a table twice its size, holding what it held. A lookup that inserts into the old one
+    /// meanwhile is lost — a miss later, as an eviction would be.
+    fn grow(&self, full: &Arc<CacheTable>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Ok(_growing) = self.growing.try_lock() else { return };
+        if !Arc::ptr_eq(&*self.table.load(), full) || full.len() >= self.max_slots {
+            return;
+        }
+        let next = CacheTable::new((full.len() * 2).min(self.max_slots));
+        let mut taken = 0;
+        for (k, id) in full.keys.iter().zip(full.ids.iter()) {
+            let h = k.load(Relaxed);
+            if h != 0 && next.insert(h, id.load(Relaxed)) {
+                taken += 1;
+            }
+        }
+        self.filled.store(taken, Relaxed);
+        self.table.store(Arc::new(next));
     }
 
     /// The id last stored under this hash, if any — to be verified.
     #[inline]
     pub fn get(&self, key_hash: u64) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
-        let (a, b, h) = Self::slots(key_hash);
+        let table = self.table.load();
+        let (a, b, h) = table.slots(key_hash);
         for i in [a, b] {
-            if self.keys[i].load(Relaxed) == h {
+            if table.keys[i].load(Relaxed) == h {
                 self.hits.fetch_add(1, Relaxed);
-                return Some(self.ids[i].load(Relaxed));
+                return Some(table.ids[i].load(Relaxed));
             }
         }
         self.misses.fetch_add(1, Relaxed);
@@ -213,12 +316,12 @@ impl LookupCache {
     #[inline]
     pub fn insert(&self, key_hash: u64, id: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        let (a, b, h) = Self::slots(key_hash);
-        // An empty slot first, else the first of the pair.
-        let i = if self.keys[a].load(Relaxed) == 0 || self.keys[a].load(Relaxed) == h { a }
-            else if self.keys[b].load(Relaxed) == 0 { b } else { a };
-        self.ids[i].store(id, Relaxed);
-        self.keys[i].store(h, Relaxed);
+        let table = self.table.load();
+        let h = if key_hash == 0 { 1 } else { key_hash };
+        if table.insert(h, id) && (self.filled.fetch_add(1, Relaxed) + 1) * 2 >= table.len() && table.len() < self.max_slots {
+            let full = arc_swap::Guard::into_inner(table);
+            self.grow(&full);
+        }
     }
 
     /// `(hits, misses, unverified)` since the last call, which resets them.
@@ -442,7 +545,8 @@ pub struct DictionaryShared {
 const STRIPES: usize = 64;
 
 impl DictionaryShared {
-    fn new(next_ids: HashMap<u32, u64>) -> Self {
+    fn new(next_ids: HashMap<u32, u64>, bounds: LookupCacheBounds) -> Self {
+        let texts: u64 = next_ids.values().sum();
         Self {
             next_ids: RwLock::new(next_ids.into_iter().map(|(f, n)| (f, AtomicU64::new(n))).collect()),
             stripes: (0..STRIPES).map(|_| Mutex::new(PendingStripe::default())).collect(),
@@ -450,7 +554,7 @@ impl DictionaryShared {
             built_group_indexes: Mutex::new(HashMap::new()),
             filters: RwLock::new(HashMap::new()),
             filter_build: Mutex::new(()),
-            lookup_cache: LookupCache::new(),
+            lookup_cache: LookupCache::new(bounds, texts),
         }
     }
 
@@ -572,9 +676,15 @@ impl SfxDictionary {
     /// its counter and pending texts carry over. `None` opens fresh (a
     /// reader, or the first open).
     pub fn open(directory: &dyn Directory, meta: &SfxDictionaryMeta, previous: Option<&SfxDictionary>) -> Self {
+        Self::open_with(directory, meta, previous, LookupCacheBounds::default())
+    }
+
+    /// `open`, with the lookup cache's bounds the index declares (used only when `previous` is `None`: a carried
+    /// dictionary keeps its cache).
+    pub fn open_with(directory: &dyn Directory, meta: &SfxDictionaryMeta, previous: Option<&SfxDictionary>, bounds: LookupCacheBounds) -> Self {
         let shared = match previous {
             Some(prev) => prev.shared.clone(),
-            None => Arc::new(DictionaryShared::new(meta.next_ids.iter().map(|(&f, &n)| (f, n)).collect())),
+            None => Arc::new(DictionaryShared::new(meta.next_ids.iter().map(|(&f, &n)| (f, n)).collect(), bounds)),
         };
         let mut fields = HashMap::new();
         for &field_id in &meta.field_ids {
@@ -650,10 +760,15 @@ impl SfxDictionary {
     /// The dictionary of an index that has committed nothing yet: no file,
     /// no id minted.
     pub fn empty() -> Self {
+        Self::empty_with(LookupCacheBounds::default())
+    }
+
+    /// `empty`, with the lookup cache's bounds the index declares.
+    pub fn empty_with(bounds: LookupCacheBounds) -> Self {
         Self {
             meta: SfxDictionaryMeta { generations: Vec::new(), next_generation: 1, next_ids: Default::default(), field_ids: Vec::new(), pending_segments: Vec::new(), reprieve_generation: None },
             fields: HashMap::new(),
-            shared: Arc::new(DictionaryShared::new(HashMap::new())),
+            shared: Arc::new(DictionaryShared::new(HashMap::new(), bounds)),
         }
     }
 
@@ -914,6 +1029,45 @@ pub fn decode_minted_texts(bytes: &[u8]) -> Option<Vec<(u32, String, TermMetaV3)
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_lookup_cache_starts_small_and_doubles_up_to_its_ceiling() {
+        let bounds = LookupCacheBounds { min_slots: 64, max_slots: 1024 };
+        let cache = LookupCache::new(bounds, 0);
+        assert_eq!(cache.slots(), 64, "an empty dictionary starts at the first size");
+        for k in 1..=10_000u64 {
+            cache.insert(k.wrapping_mul(0x9E37_79B9_7F4A_7C15), k);
+        }
+        assert_eq!(cache.slots(), 1024, "it doubled as it filled, and stopped at the ceiling");
+        let last = 10_000u64;
+        assert_eq!(cache.get(last.wrapping_mul(0x9E37_79B9_7F4A_7C15)), Some(last), "the last text is found");
+        assert_eq!(LookupCache::new(bounds, 100).slots(), 256, "a written dictionary starts at twice its texts");
+        assert_eq!(LookupCache::new(bounds, 1 << 20).slots(), 1024, "never above the ceiling");
+    }
+
+    #[test]
+    fn a_grown_lookup_cache_keeps_what_it_held() {
+        let cache = LookupCache::new(LookupCacheBounds { min_slots: 16, max_slots: 1 << 16 }, 0);
+        let keys: Vec<u64> = (1..=200u64).map(|k| k.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        for (i, &h) in keys.iter().enumerate() {
+            cache.insert(h, i as u64);
+        }
+        assert!(cache.slots() >= 512, "it grew past twice the texts: {}", cache.slots());
+        let found = keys.iter().enumerate().filter(|&(i, &h)| cache.get(h) == Some(i as u64)).count();
+        assert!(found >= 190, "the table it grew into holds the texts of the former ones: {found} of 200");
+    }
+
+    #[test]
+    fn declared_lookup_cache_bounds_are_powers_of_two_within_each_other() {
+        let mut settings = crate::index::IndexSettings::default();
+        assert_eq!(LookupCacheBounds::from_settings(&settings), LookupCacheBounds::default());
+        settings.lookup_cache_min_slots = Some(1000);
+        settings.lookup_cache_max_slots = Some(3000);
+        assert_eq!(LookupCacheBounds::from_settings(&settings), LookupCacheBounds { min_slots: 1024, max_slots: 4096 });
+        settings.lookup_cache_min_slots = Some(1 << 20);
+        assert_eq!(LookupCacheBounds::from_settings(&settings).min_slots, 4096, "the first size never above the ceiling");
+    }
+
     use super::*;
 
     fn meta(own_len: u16) -> TokenMetaV3 {

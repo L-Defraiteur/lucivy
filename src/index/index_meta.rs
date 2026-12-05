@@ -350,6 +350,16 @@ pub struct IndexSettings {
     #[serde(default = "return_true")]
     #[serde(skip_serializing_if = "is_true")]
     pub dictionary_wait: bool,
+    /// Shard dictionary: the first size of the lookup cache, in slots of 16 bytes (`LookupCacheBounds`, lucivy
+    /// 4.6.2). Default 4 096; a written index starts at twice its texts.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_min_slots: Option<u32>,
+    /// Shard dictionary: the ceiling of the lookup cache, in slots of 16 bytes (lucivy 4.6.2). Default 2²²
+    /// (64 MB), 2¹⁸ on wasm32. A host holding many bases bounds each one's here.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_cache_max_slots: Option<u32>,
 }
 
 /// Version of an index whose meta.json predates the field: those were v2.
@@ -391,6 +401,8 @@ impl Default for IndexSettings {
             derived_in_ram: false,
             positions: true,
             dictionary_wait: true,
+            lookup_cache_min_slots: None,
+            lookup_cache_max_slots: None,
             min_lucivy: None,
         }
     }
@@ -736,6 +748,8 @@ mod tests {
                 derived_in_ram: false,
                 positions: true,
                 dictionary_wait: true,
+                lookup_cache_min_slots: None,
+                lookup_cache_max_slots: None,
                 min_lucivy: None,
             }
         );
