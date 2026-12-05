@@ -2,7 +2,13 @@
 
 **One index answers every question, and every answer is checked.** The default index answers exact substrings, matches across separators, typos across token boundaries, regular expressions and two-character needles — with BM25 and the exact bytes of every match — and nothing to configure per question; the ground-truth harness compares every answer to a scan of the files. From C++. Runs in your process, in your transaction (`lucivy::BlobBackend`), and the same engine runs in the browser. Powered by Rust via a CXX bridge, MIT.
 
-Version 4.6.1 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
+Version 4.6.2 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
+
+### What's new in 4.6.2
+
+- **Fix: the first write into a small index no longer costs ~24 MiB per shard.** The shard dictionary's lookup cache was
+  a fixed 64 MB table; it now starts at 64 KB and grows with the dictionary. `lookup_cache_min_slots` and
+  `lookup_cache_max_slots` in the schema config bound it per index, for a host holding many bases.
 
 ### What's new in 4.6.1
 

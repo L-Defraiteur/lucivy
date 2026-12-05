@@ -1,3 +1,15 @@
+Lucivy 4.6.2 — 5 December 2026
+==============================
+
+- **Fix: the first write into a small index keeps little memory.** On a shard-dictionary index (sfx v4, the default)
+  every token lookup went through a fixed table of 2²² slots, 64 MB per index, sized for the whole Linux kernel; the
+  first inserts touched its pages, and a small base kept ~24 MiB per written shard after its first write (a host
+  holding a thousand tenant bases measured +68 MiB per base). The table now starts at 4 096 slots (64 KB), or twice
+  the texts of a written index, and doubles as it fills, up to 2²² (2¹⁸ on wasm32). `lookup_cache_min_slots` and
+  `lookup_cache_max_slots` in the schema config declare both per index, fixed at creation, absent from `meta.json`
+  when not set: a 4.6.1 reads such an index unchanged. Witness `lucivy_core/tests/test_first_write_memory.rs` (ten
+  small bases: 23.8 MiB per base before, under 12 after); indexing 30 000 kernel files takes the same time.
+
 Lucivy 4.6.1 — 5 December 2026
 ==============================
 
