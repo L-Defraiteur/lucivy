@@ -151,7 +151,14 @@ impl ManagedDirectory {
             // 2) writer change meta.json (for instance after a merge or a commit)
             // 3) gc kicks in.
             // 4) gc removes a file that was useful for process B, before process B opened it.
-            match self.acquire_lock(&META_LOCK) {
+            //
+            // **Tried, never waited for** (lucivy 4.6.1, 5 December 2026). The collection runs on a scheduler thread,
+            // and a reader reloading holds this lock while it waits for its segment readers, opened as scheduler
+            // tasks: a collection blocked here, and a merge blocked on the managed list it holds, left no thread for
+            // the reader — the core CI of PR 74 froze six hours, reproduced on two cores. A busy lock skips this turn;
+            // the next collection collects.
+            let try_meta_lock = Lock { filepath: META_LOCK.filepath.clone(), is_blocking: false };
+            match self.acquire_lock(&try_meta_lock) {
                 Ok(_meta_lock) => {
                     let living_files = get_living_files();
                     for managed_path in &meta_informations_rlock.managed_paths {
@@ -159,6 +166,10 @@ impl ManagedDirectory {
                             files_to_delete.push(managed_path.clone());
                         }
                     }
+                }
+                Err(LockError::LockBusy) => {
+                    info!("Garbage collection skipped: a reader holds the meta lock");
+                    return Ok(GarbageCollectionResult { deleted_files: Vec::new(), failed_to_delete_files: Vec::new() });
                 }
                 Err(err) => {
                     error!("Failed to acquire lock for GC");
