@@ -208,7 +208,7 @@ impl SchemaConfig {
             .map_err(|e| format!("invalid config JSON: {e}"))?;
         let known = ["fields", "tokenizer", "shards", "df_threshold",
                      "balance_weight", "sfx", "sfx_version", "shared_dictionary", "derived_in_ram",
-                     "positions", "lazy_writer", "writer_threads", "writer_heap"];
+                     "positions", "dictionary_wait", "lazy_writer", "writer_threads", "writer_heap"];
         let known_field = ["name", "type", "stored", "indexed", "fast"];
         if let Some(obj) = v.as_object_mut() {
             obj.retain(|k, _| known.contains(&k.as_str()));
