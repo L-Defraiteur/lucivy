@@ -1,6 +1,13 @@
-Unreleased
-==========
+Lucivy 4.6.1 — 5 December 2026
+==============================
 
+- **Fix: the garbage collection never waits for the meta lock.** It ran on a scheduler thread and took `META_LOCK`
+  blocking, while a reloading reader holds that lock and waits for its segment readers, opened as scheduler tasks;
+  with two scheduler threads — one in the collection, the other in a merge waiting for the managed list the collection
+  held — no thread was left for the reader, and everything stopped (lucivy's CI froze six hours on
+  `test_merge_drops_dead_ids`; reproduced on two cores, 3rd run). The collection now tries the lock and skips its turn
+  when it is held; the next one collects. Witness `tests/gc_never_blocks_on_meta_lock.rs`; with the fix, 60 runs out of
+  60 on two cores. Present in 4.6.0 and earlier.
 - **A writer born at the first write, and a writer budget per index.** `SchemaConfig` takes `lazy_writer` (the writer,
   its lock and its indexing workers are made at the first write or commit, not at the opening), `writer_threads` and
   `writer_heap` (its budget, declared per index; `LUCIVY_WRITER_THREADS` and `LUCIVY_WRITER_HEAP` stay diagnostic

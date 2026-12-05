@@ -1,8 +1,16 @@
-# lucivy 4.6.0
+# lucivy 4.6.1
 
 **One index answers every question, and every answer is checked.** The default index answers exact substrings, matches across separators, typos across token boundaries, regular expressions and two-character needles — with BM25 and the exact bytes of every match — and nothing to configure per question; the ground-truth harness compares every answer to a scan of the files. From Python. Runs in your process, in your transaction (bring your own storage), and the same engine runs in the browser. Powered by Rust, MIT.
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — runs entirely in your browser via WASM.
+
+### What's new in 4.6.1
+
+- **Fix: a rare deadlock between the garbage collection and a reloading reader**, seen on machines with few cores (the
+  CI froze six hours): the collection now skips its turn instead of waiting for the reader's lock.
+- **A writer born at the first write, and a writer budget per index**: `lazy_writer`, `writer_threads` and
+  `writer_heap` in the schema config, stored with the index. Nothing changes without them.
+- **Fix:** `dictionary_wait` comes back from the stored config.
 
 ### What's new in 4.6.0
 
@@ -213,7 +221,7 @@ Where a cell says "not with this analyzer", a purpose-built analyzer or plugin m
 ## Install
 
 ```bash
-pip install lucivy  # 4.6.0
+pip install lucivy  # 4.6.1
 ```
 
 ## Quick start

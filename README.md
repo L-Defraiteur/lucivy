@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="lucivy" width="160">
 </p>
 
-# lucivy 4.6.0
+# lucivy 4.6.1
 
 [![PyPI](https://img.shields.io/pypi/v/lucivy?label=PyPI&color=blue)](https://pypi.org/project/lucivy/)
 [![npm](https://img.shields.io/npm/v/lucivy?label=npm&color=cb3837)](https://www.npmjs.com/package/lucivy)
@@ -35,16 +35,13 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
-### Unreleased: writer lifecycle and per-index budgets
+### What's new in 4.6.1
 
-Rust `SchemaConfig` accepts `lazy_writer`, `writer_threads` and `writer_heap`.
-For example, `"lazy_writer": true, "writer_threads": 1, "writer_heap": 20000000`
-defers the writer and its lock until the first write or commit, with one writer
-thread and a total heap budget of 20,000,000 bytes per shard. The settings are
-stored with the index and retained on reopening. Without these options, the
-existing writer defaults apply. `LUCIVY_WRITER_THREADS` and `LUCIVY_WRITER_HEAP`
-remain diagnostic overrides. This is unreleased; the published version below
-is unchanged.
+- **Fix: a rare deadlock between the garbage collection and a reloading reader**, seen on machines with few cores (the
+  CI froze six hours): the collection now skips its turn instead of waiting for the reader's lock.
+- **A writer born at the first write, and a writer budget per index**: `lazy_writer`, `writer_threads` and
+  `writer_heap` in the schema config, stored with the index. Nothing changes without them.
+- **Fix:** `dictionary_wait` comes back from the stored config.
 
 ### What's new in 4.6.0
 
@@ -302,7 +299,7 @@ A patch release that fixes concurrency between searches and writes. The index fo
   3.0.x does not open a 4.0 index; the first commit in 4.0 converts without
   return.
 - One version number for the whole workspace: `ld-lucivy`, `lucivy-core`,
-  `luciole`, `lucistore`, `sparse-vector` and the four bindings are all 4.6.0.
+  `luciole`, `lucistore`, `sparse-vector` and the four bindings are all 4.6.1.
 
 3.0.x brought SFX v3 (exact byte spans on every query mode), boolean syntax,
 Jaro-Winkler, query warnings, bring-your-own-storage in every binding, snapshots
