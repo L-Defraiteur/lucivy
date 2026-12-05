@@ -1,3 +1,19 @@
+Unreleased
+==========
+
+- **A writer born at the first write, and a writer budget per index.** `SchemaConfig` takes `lazy_writer` (the writer,
+  its lock and its indexing workers are made at the first write or commit, not at the opening), `writer_threads` and
+  `writer_heap` (its budget, declared per index; `LUCIVY_WRITER_THREADS` and `LUCIVY_WRITER_HEAP` stay diagnostic
+  overrides). Stored in the index's config and kept at every reopen. Nothing changes without them. Measured: an open
+  base of two entities × four shards and 1 000 documents costs 4.4 MiB, 2.9 with one writer thread.
+- **Fix: `dictionary_wait` comes back from the stored config.** `SchemaConfig::from_stored_json` keeps an allowlist of
+  keys; `dictionary_wait` was missing from it (as `lazy_writer`, `writer_threads` and `writer_heap` were before their
+  release), and the config of a reopened index no longer said it — the index itself kept the setting in its
+  `meta.json`. Witness `tests/test_stored_config_round_trip.rs` names every field of `SchemaConfig` without
+  `..Default::default()`: a field added later breaks its build until it is listed, then fails it until the allowlist
+  keeps it.
+- The logo at the top of the README (`assets/`, excluded from the crate package).
+
 Lucivy 4.6.0 — 30 November 2026
 ===============================
 
