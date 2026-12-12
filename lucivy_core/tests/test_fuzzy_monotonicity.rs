@@ -1,7 +1,7 @@
 //! Monotonicity test: fuzzy d=1 must be a superset of exact d=0.
 //!
 //! Two test suites:
-//! 1. Real repo queries: edge-case cross-token substrings from the rag3db repo
+//! 1. Real repo queries: edge-case cross-token substrings from the repository corpus (`common::repo_corpus`, Kuzu)
 //! 2. Synthetic SKU test: random alphanumeric codes in documents, verified
 //!    that fuzzy search finds them all (simulates product catalog RAG)
 
@@ -17,7 +17,7 @@ use std::collections::HashSet;
 // ═══════════════════════════════════════════════════════════════════════
 
 fn collect_repo_files() -> Vec<(String, String)> {
-    let root = common::rag3db_clone();
+    let root = common::repo_corpus();
 
     let exclude = vec![".git"];
     let mut files = Vec::new();
@@ -187,7 +187,7 @@ fn search_ranked(handle: &LucivyHandle, query_text: &str, distance: u8, limit: u
 #[test]
 fn test_monotonicity_real_repo() {
     let files = collect_repo_files();
-    if !common::usable("rag3db clone (common::rag3db_clone)", files.len(), 1, "skipped, nothing is checked") {
+    if !common::usable("repository corpus (common::repo_corpus)", files.len(), 1, "skipped, nothing is checked") {
         return;
     }
     eprintln!("Collected {} files", files.len());
@@ -198,17 +198,16 @@ fn test_monotonicity_real_repo() {
 
     // Edge-case queries: cross-token substrings, mid-token starts/ends
     let queries = vec![
-        // Cross CamelCase boundary (rag3 + weaver → rag3weaver)
-        "rag3weaver",
-        // Cross CamelCase with typo
-        "rak3weaver",
-        // Mid-token start: "3db" starts mid-token "rag3db"
-        "3db",
-        // Cross-token mid→mid: ends mid-token "rag3db", crosses gap, starts "is"
-        // (only works if content has "rag3db is")
-        "3db_val",
+        // Across a digit inside a token (utf8 + proc → utf8proc)
+        "utf8proc",
+        // The same with a typo
+        "utf8prok",
+        // Mid-token start: "uzu" starts mid-token "kuzu"
+        "uzu",
+        // Cross-token mid→mid: ends mid-token "kuzu", crosses the gap, starts "val"
+        "zu_val",
         // Compound function names
-        "rag3db_value_destroy",
+        "kuzu_value_destroy",
         // Substring of compound: starts mid-token
         "alue_dest",
         // Short fuzzy-sensitive tokens
@@ -239,7 +238,7 @@ fn test_monotonicity_real_repo() {
 
     // Ranking check: for multi-word queries, d=0 results should be ranked
     // among the top results in d=1 (coverage boost should prioritize them).
-    let ranking_queries = vec!["3db_val", "rag3db_value_destroy", "alue_dest", "query_result_is_success"];
+    let ranking_queries = vec!["zu_val", "kuzu_value_destroy", "alue_dest", "query_result_is_success"];
     let mut ranking_failures = 0;
     // Keys are paths (`doc_keys`); the content comes from the collected files.
     let content_of = |path: &str| -> &str {
@@ -587,12 +586,12 @@ fn test_fuzzy_long_api_keys() {
 
 #[test]
 fn test_diag_miss_count() {
-    // Index a single file that contains "rag3db_value_destroy" exactly.
+    // Index a single file that contains "kuzu_value_destroy" exactly.
     // Diagnose which trigrams the fuzzy pipeline misses.
     let content = std::fs::read_to_string(
         std::env::var("DIAG_FILE").unwrap_or_else(|_| {
             // Runs by default: the clone only if it is already there (no network).
-            match common::rag3db_clone_if_present() {
+            match common::repo_corpus_if_present() {
                 Some(root) => format!("{}/test/c_api/query_result_test.cpp", root.display()),
                 None => String::new(),
             }
@@ -602,13 +601,13 @@ fn test_diag_miss_count() {
         Ok(c) => c,
         Err(_) => {
             // A missing file is a missing corpus: red with its recipe, or a skip said as such.
-            assert!(!common::usable("rag3db clone (test/c_api/query_result_test.cpp)", 0, 1, "skipped, nothing is checked"));
+            assert!(!common::usable("repository corpus (test/c_api/query_result_test.cpp)", 0, 1, "skipped, nothing is checked"));
             return;
         }
     };
 
     let query_text = std::env::var("DIAG_QUERY")
-        .unwrap_or_else(|_| "rag3db_value_destroy".into());
+        .unwrap_or_else(|_| "kuzu_value_destroy".into());
 
     eprintln!("=== DIAG: query='{}' file_len={} ===", query_text, content.len());
 

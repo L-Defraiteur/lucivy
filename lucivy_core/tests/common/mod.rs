@@ -29,7 +29,7 @@ pub fn recipe(root: &str) -> String {
                   \x20 ln -sfn ~/lucivy_bench/linux-7.2 /tmp/lucivy-cmp\n\
                   \x20 ln -sfn ~/lucivy_bench/linux-7.2 /tmp/lucivy-cmp-90k";
     let repo = format!(
-        "  git clone --depth=1 https://github.com/L-Defraiteur/rag3db.git {root}\n\
+        "  git clone --depth=1 --branch {REPO_CORPUS_TAG} {REPO_CORPUS_URL} {root}\n\
          \x20 or V3_CORPUS=/path/to/another/tree (the CI uses its own checkout: V3_CORPUS=.)"
     );
     let luce = "  build it with the Python binding: create an index with a stored `content` field, add the\n\
@@ -94,7 +94,7 @@ pub fn usable(root: &str, found: usize, min: usize, substitute: &str) -> bool {
 //   returned guard drops, panic included;
 // - a report a person reads after the run: `report_path(name)`, under the
 //   target's own tmp directory (`CARGO_TARGET_TMPDIR`), not /tmp;
-// - a corpus a test reads: one of `CORPUS_ROOTS`, or `rag3db_clone()`.
+// - a corpus a test reads: one of `CORPUS_ROOTS`, or `repo_corpus()`.
 
 /// A fresh directory for one test, removed when the guard drops.
 pub fn scratch(label: &str) -> tempfile::TempDir {
@@ -117,51 +117,62 @@ pub const CORPUS_ROOTS: &[&str] = &[
     "/tmp/lucivy_parity_native",
 ];
 
-/// A clone of the rag3db repository for the corpus tests (`RAG3DB_ROOT` wins):
-/// kept between runs under the user's cache, not in /tmp.
-pub fn rag3db_clone() -> std::path::PathBuf {
-    if let Ok(root) = std::env::var("RAG3DB_ROOT") {
+/// **The repository corpus of the tests that read real code** (12 December 2026): Kuzu, public under the MIT licence,
+/// pinned here and nowhere else. It was the rag3db repository until rag3db went private; rag3db descends from Kuzu, so
+/// the same C and C++ code. Cloned read only into the user's cache; nothing of it enters our repositories.
+pub const REPO_CORPUS_URL: &str = "https://github.com/kuzudb/kuzu.git";
+/// The tag cloned, and the commit it must be (checked after the clone).
+pub const REPO_CORPUS_TAG: &str = "v0.11.3";
+pub const REPO_CORPUS_COMMIT: &str = "27cba5b91423c96a0a0507c92dfe0e1654f7f184";
+
+/// The repository corpus (`LUCIVY_REPO_CORPUS` wins): cloned once at the pinned commit, kept between runs under the
+/// user's cache, not in /tmp. A clone that fails is a red test that says the corpus is unreachable, never a skip.
+pub fn repo_corpus() -> std::path::PathBuf {
+    if let Ok(root) = std::env::var("LUCIVY_REPO_CORPUS") {
         return root.into();
     }
-    let path = rag3db_clone_path();
+    let path = repo_corpus_path();
     if !path.exists() {
         let parent = path.parent().unwrap();
-        std::fs::create_dir_all(parent).expect("create the clone's parent");
+        std::fs::create_dir_all(parent).expect("create the corpus clone's parent");
         // Several tests of one binary call this at once: each clones into a
         // directory of its own, then renames it into place. The loser of the
         // race throws its copy away and takes the winner's.
-        let staging = tempfile::Builder::new().prefix("rag3db-clone-").tempdir_in(parent)
-            .expect("create the clone's staging directory");
+        let staging = tempfile::Builder::new().prefix("repo-corpus-").tempdir_in(parent)
+            .expect("create the corpus clone's staging directory");
         let target = staging.path().join("repo");
-        eprintln!("Cloning https://github.com/L-Defraiteur/rag3db.git into {} ...", path.display());
-        let status = std::process::Command::new("git")
-            .args(["clone", "--quiet", "--depth", "1", "https://github.com/L-Defraiteur/rag3db.git"])
+        eprintln!("Cloning {REPO_CORPUS_URL} at {REPO_CORPUS_TAG} into {} ...", path.display());
+        let cloned = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--depth", "1", "--branch", REPO_CORPUS_TAG, REPO_CORPUS_URL])
             .arg(&target)
+            .stderr(std::process::Stdio::null())
             .status()
-            .expect("git clone failed");
-        assert!(status.success(), "git clone failed");
+            .is_ok_and(|s| s.success());
+        assert!(cloned, "corpus unreachable: git clone of {REPO_CORPUS_URL} at {REPO_CORPUS_TAG} failed — this test fails, it is not skipped");
+        let head = std::process::Command::new("git").arg("-C").arg(&target).args(["rev-parse", "HEAD"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        assert_eq!(head, REPO_CORPUS_COMMIT, "the corpus tag {REPO_CORPUS_TAG} is not the pinned commit any more");
         if std::fs::rename(&target, &path).is_err() {
-            assert!(path.exists(), "the clone could not be moved into {}", path.display());
+            assert!(path.exists(), "the corpus clone could not be moved into {}", path.display());
         }
     }
     path
 }
 
-/// Where `rag3db_clone()` keeps its clone, without `RAG3DB_ROOT`.
-fn rag3db_clone_path() -> std::path::PathBuf {
+/// Where `repo_corpus()` keeps its clone, without `LUCIVY_REPO_CORPUS`: named by the pinned commit.
+fn repo_corpus_path() -> std::path::PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("lucivy-tests").join("rag3db-clone")
+    base.join("lucivy-tests").join(format!("kuzu-{}", &REPO_CORPUS_COMMIT[..12]))
 }
 
-/// The rag3db clone if it is already there (`RAG3DB_ROOT`, or the cache of
-/// `rag3db_clone()`), without cloning: for a test that runs by default and
-/// must not reach the network.
-pub fn rag3db_clone_if_present() -> Option<std::path::PathBuf> {
-    if let Ok(root) = std::env::var("RAG3DB_ROOT") {
+/// The repository corpus if it is already there (`LUCIVY_REPO_CORPUS`, or the cache of `repo_corpus()`), without
+/// cloning: for a test that runs by default and must not reach the network.
+pub fn repo_corpus_if_present() -> Option<std::path::PathBuf> {
+    if let Ok(root) = std::env::var("LUCIVY_REPO_CORPUS") {
         return Some(root.into());
     }
-    let path = rag3db_clone_path();
+    let path = repo_corpus_path();
     path.exists().then_some(path)
 }

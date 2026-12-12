@@ -1,6 +1,6 @@
 //! Reproduce the playground indexation flow natively.
 //!
-//! Indexes the rag3db repo files exactly like the WASM playground:
+//! Indexes the repository corpus (`common::repo_corpus`, Kuzu) exactly like the WASM playground:
 //! - Same TEXT_EXTENSIONS filter
 //! - Same isBinaryContent check (null byte in first 512 bytes)
 //! - Same MAX_FILE_SIZE = 100KB
@@ -8,8 +8,7 @@
 //! - No drain_merges (WASM doesn't call it)
 //! - Fields: path (text, stored, not indexed) + content (text, stored, indexed)
 //!
-//! The repo root defaults to the rag3db parent directory (packages/rag3db/).
-//! Set RAG3DB_ROOT env var to override.
+//! The corpus is cloned once at its pinned commit; `LUCIVY_REPO_CORPUS` overrides it.
 
 mod common;
 
@@ -49,10 +48,10 @@ fn is_binary_content(content: &[u8]) -> bool {
     content[..content.len().min(512)].contains(&0)
 }
 
-/// Collect files from the rag3db repo, matching the playground's exact filtering.
-/// Uses RAG3DB_ROOT env var, or a clone kept by `common::rag3db_clone`.
+/// Collect files from the repository corpus, matching the playground's exact filtering.
+/// Uses `LUCIVY_REPO_CORPUS`, or the clone kept by `common::repo_corpus`.
 fn collect_repo_files() -> Vec<(String, String)> {
-    let root = common::rag3db_clone();
+    let root = common::repo_corpus();
 
     eprintln!("Indexing from: {}", root.display());
 
@@ -115,14 +114,14 @@ fn test_playground_repro() {
     let files = collect_repo_files();
     eprintln!("Collected {} files", files.len());
 
-    // Verify we got the rag3db repo (not just ld-lucivy)
+    // Verify we got the corpus repository (not just ld-lucivy)
     let has_cmake = files.iter().any(|(p, _)| p.contains("CMakeLists"));
     let has_extension = files.iter().any(|(p, _)| p.starts_with("extension/"));
     eprintln!("Has CMakeLists: {}, Has extension/: {}", has_cmake, has_extension);
 
-    // Check if "librag3weaver" is in any file (the bug trigger)
-    let has_librag3weaver = files.iter().any(|(_, c)| c.contains("librag3weaver"));
-    eprintln!("Has 'librag3weaver' in content: {}", has_librag3weaver);
+    // A library name across a digit-free compound, as the playground's bug trigger was
+    let has_libkuzu = files.iter().any(|(_, c)| c.contains("libkuzu"));
+    eprintln!("Has 'libkuzu' in content: {}", has_libkuzu);
 
     // ── Create index exactly like the playground ──
     let scratch = common::scratch("test_playground_repro");
@@ -174,13 +173,13 @@ fn test_playground_repro() {
 
     // ── Test queries ──
     let test_cases: Vec<(&str, u8)> = vec![
-        ("rag3weaver", 0),
-        ("rag3weaver", 1),
-        ("rak3weaver", 1),
-        ("rag3db", 1),
-        // Multi-token: d=0 works but d=1 doesn't — BUG
-        ("Build rag3weaver Rust static lib for WASM emscripten Only used in WASM builds Native", 0),
-        ("Build rag3weaver Rust static lib for WASM emscripten Only used in WASM builds Native", 1),
+        ("utf8proc", 0),
+        ("utf8proc", 1),
+        ("utf8prok", 1),
+        ("kuzu", 1),
+        // Multi-token, a CMake comment: d=0 worked but d=1 did not — the playground's bug
+        ("symbols in executables are not accessible by loaded shared libraries", 0),
+        ("symbols in executables are not accessible by loaded shared libraries", 1),
     ];
 
     for (query_text, distance) in &test_cases {

@@ -15,7 +15,7 @@ use lucivy_core::snapshot;
 use ld_lucivy::collector::TopDocs;
 use ld_lucivy::query::HighlightSink;
 
-// The corpus is the rag3db clone when present (`common::rag3db_clone_if_present`); the index goes to a scratch directory;
+// The corpus is the repository corpus when present (`common::repo_corpus_if_present`); the index goes to a scratch directory;
 // the .luce is kept for reuse under `common::report_path` (not in /tmp).
 const LUCE_FILE: &str = "lucivy_bench_rag3db.luce";
 const MAX_FILE_SIZE: u64 = 100_000;
@@ -125,12 +125,12 @@ fn bench_rag3db_contains() {
     // This test runs by default: it takes the clone only when it is already
     // there, as it took /tmp/rag3db_bench before, and indexes nothing without it.
     let no_corpus = common::scratch("bench-no-corpus");
-    let rag3db_clone = common::rag3db_clone_if_present().unwrap_or_else(|| no_corpus.path().join("absent"));
+    let corpus = common::repo_corpus_if_present().unwrap_or_else(|| no_corpus.path().join("absent"));
     let scratch = common::scratch("bench-index");
     let index_dir = scratch.path().to_str().unwrap();
     let luce_file = common::report_path(LUCE_FILE);
-    eprintln!("\n=== Collecting files from {} ===", rag3db_clone.display());
-    let files = collect_files(&rag3db_clone);
+    eprintln!("\n=== Collecting files from {} ===", corpus.display());
+    let files = collect_files(&corpus);
     eprintln!("Found {} text files", files.len());
 
     eprintln!("=== Indexing ===");
