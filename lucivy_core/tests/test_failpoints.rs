@@ -184,3 +184,45 @@ fn a_failed_tagged_commit_is_brought_back_before_the_close() {
         assert!(after.iter().any(|(id, _)| *id == 103) && !after.iter().any(|(id, _)| *id == 102), "{door}: {after:?}");
     }
 }
+
+/// **A close after a tagged commit cut before the root leaves the shard ahead, as a death would** (lucivy 4.6.3,
+/// ticket of 30 November 2026). `commit_tagged(2)` fails at `tagged::before_root`: a shard committed generation 2, the
+/// root still says 1. The caller closes without `revert_to`. `close` used to commit every shard under the current
+/// generation, 1: the shard holding the failed document then said 1, `tagged_generations` saw nothing wrong, and the
+/// document stayed served under a generation the caller never validated with it. Now the shard is left as it is,
+/// `close` says so, and the reopened index says it until `revert_to(1)` brings it back.
+#[test]
+fn a_close_after_a_tagged_commit_cut_before_the_root_leaves_the_shard_ahead() {
+    let _scenario = fail::FailScenario::setup();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 4
+    })).unwrap();
+    let snap = |index: &ShardedHandle| -> Vec<u64> {
+        let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "common" })).unwrap();
+        let results = index.search(&q, 100, None).unwrap();
+        let mut ids = index.node_ids_of(&results).unwrap();
+        ids.sort();
+        ids
+    };
+    let dir = common::scratch("close-after-cut");
+    let path = dir.path().to_str().unwrap().to_string();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    for i in 0..8u64 {
+        index.add_document_json(i, &serde_json::json!({ "content": format!("common alpha {i}") })).unwrap();
+    }
+    index.commit_tagged(1).unwrap();
+    let at_1 = snap(&index);
+    index.add_document_json(102, &serde_json::json!({ "content": "common gamma failed" })).unwrap();
+    fail::cfg("tagged::before_root", "return").unwrap();
+    assert!(index.commit_tagged(2).is_err(), "the injected failure");
+    fail::remove("tagged::before_root");
+    let closed = index.close();
+    drop(index);
+    let index = ShardedHandle::open(&path).unwrap();
+    assert!(index.tagged_generations().is_err(),
+        "reopened after the close, a shard is still seen ahead of the root (close said {closed:?})");
+    assert!(closed.is_err(), "close says it left a shard ahead of the root");
+    index.revert_to(1).unwrap();
+    assert_eq!(snap(&index), at_1, "back at 1: the failed document is gone");
+    assert_eq!(index.tagged_generations().unwrap(), (vec![1], 1));
+}
