@@ -3231,12 +3231,29 @@ impl ShardedHandle {
                 Ok(None) => {}
                 Err(e) => keep(format!("close: the current generation: {e}")),
             }
-            // Commit all shards in parallel.
-            let results: Vec<Result<(), String>> = self.shard_pool.scatter(
-                |r| ShardMsg::Commit { fast: false, reply: r },
+            // A shard ahead of the root (a tagged commit cut before the root named its generation) is left as it is,
+            // as a death would leave it: committed under the current generation, its documents of the failed commit
+            // would be served under a generation the caller never validated with them (ticket of 30 November 2026).
+            let ahead = match self.shards_ahead_of_the_root() {
+                Ok(ahead) => ahead,
+                Err(e) => {
+                    keep(format!("close: the shards' generations: {e}"));
+                    Vec::new()
+                }
+            };
+            for &(i, at) in &ahead {
+                keep(format!(
+                    "close: shard_{i} is at generation {at}, ahead of the root: left as it is — revert_to the generation the caller keeps"
+                ));
+            }
+            // Commit the other shards in parallel.
+            let targets: Vec<usize> = (0..self.shards.len()).filter(|i| !ahead.iter().any(|(a, _)| a == i)).collect();
+            let results: Vec<(usize, Result<(), String>)> = self.shard_pool.scatter_to(
+                &targets,
+                |_, r| ShardMsg::Commit { fast: false, reply: r },
                 "close_shard",
             );
-            for (i, result) in results.into_iter().enumerate() {
+            for (i, result) in results {
                 if let Err(e) = result {
                     keep(format!("close shard_{i}: {e}"));
                 }

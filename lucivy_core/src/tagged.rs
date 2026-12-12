@@ -407,6 +407,25 @@ impl ShardedHandle {
         Ok(Some(format!("{PAYLOAD_PREFIX}{current}")))
     }
 
+    /// **The shards whose `meta.json` names a generation above the root's current one** (lucivy 4.6.3): a
+    /// `commit_tagged` cut after they committed and before the root named the generation. `close` leaves them as they
+    /// are, as a death would; `tagged_generations` says them, `revert_to` brings them back. Empty untagged.
+    pub(crate) fn shards_ahead_of_the_root(&self) -> Result<Vec<(usize, u64)>, String> {
+        if !self.is_tagged() {
+            return Ok(Vec::new());
+        }
+        let (_, current) = self.tagged_state()?;
+        let mut ahead = Vec::new();
+        for (i, shard) in self.shards.iter().enumerate() {
+            if let Some(at) = shard_generation(shard)? {
+                if at > current {
+                    ahead.push((i, at));
+                }
+            }
+        }
+        Ok(ahead)
+    }
+
     /// The commits that bypass `commit_inner` write a `meta.json` with no generation: refused on a tagged index.
     pub(crate) fn refuse_untagged_bypass(&self, what: &str) -> Result<(), String> {
         if self.is_tagged() {
