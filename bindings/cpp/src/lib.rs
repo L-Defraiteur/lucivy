@@ -1966,16 +1966,18 @@ mod tests {
         idx.close().unwrap();
     }
 
+    /// **`rollback` drops what was not committed** (lucivy 4.6.3): it was a stub that always failed and discarded
+    /// nothing, so a caller whose own transaction rolled back had no way to take its documents back out.
     #[test]
-    fn rollback_is_an_honest_error() {
+    fn rollback_drops_the_uncommitted_documents() {
         let dir = TempDir::new("rollback");
         let idx = lucivy_create(&dir.path(), SCHEMA, 1).unwrap();
         idx.add(1, r#"{"title":"a","body":"mutex"}"#).unwrap();
-        let err = idx.rollback().unwrap_err();
-        assert!(err.contains("not supported"), "{err}");
-        // Nothing was discarded: the document lands at the next commit.
         idx.commit().unwrap();
-        assert_eq!(idx.num_docs(), 1);
+        idx.add(2, r#"{"title":"b","body":"spinlock"}"#).unwrap();
+        idx.rollback().unwrap();
+        idx.commit().unwrap();
+        assert_eq!(idx.num_docs(), 1, "the document added after the commit is gone");
         idx.close().unwrap();
     }
 }
