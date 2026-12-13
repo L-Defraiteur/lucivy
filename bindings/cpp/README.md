@@ -281,7 +281,9 @@ index->close();
 index->drop_index();
 ```
 
-`rollback()` is **not supported** on the sharded handle. It always returns an error and discards nothing: documents added since the last commit stay queued and land at the next `commit()` (or at the next search, which auto-flushes). It only exists so the 2.x header still links.
+`rollback()` drops every change not yet committed (since 4.6.3; before, it always failed and discarded nothing).
+
+**Tagged generations** (since 4.6.3 in this binding): an index that follows its caller's own commits. `commit_tagged(g)` makes generation `g`; the caller notes `g` durably on its side, then `release_below(g)` frees the older ones. After a crash or a failed `commit_tagged`, `revert_to(g)` brings the index back to the generation the caller kept, bit for bit, and `tagged_generations()` (or `lucivy_tagged_generations_at(path)`, without opening the index) says where it stands. On a tagged index `commit()` is refused; `commit_keeping_generation()` commits a maintenance without making a generation.
 
 ### Documents
 

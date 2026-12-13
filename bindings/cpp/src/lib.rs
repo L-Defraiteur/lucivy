@@ -111,6 +111,12 @@ mod ffi {
         field_type: String,
     }
 
+    /// The tagged generations an index keeps, ascending, and the current one (`tagged_generations`).
+    struct TaggedGenerations {
+        generations: Vec<u64>,
+        current: u64,
+    }
+
     struct ShardVersionInfo {
         shard_id: u32,
         version: String,
@@ -219,11 +225,43 @@ mod ffi {
         // Call commit() explicitly to control the commit point.
         fn commit(self: &LucivyIndex) -> Result<()>;
 
-        // NOT SUPPORTED. Always returns an error and discards nothing: the
-        // sharded handle has no rollback, pending documents stay queued and
-        // land at the next commit (searches auto-flush them). Kept for
-        // signature compatibility with the 2.x header only.
+        // Drop every change not yet committed: the documents added, updated and
+        // removed since the last commit, on every shard. Searches never saw them.
         fn rollback(self: &LucivyIndex) -> Result<()>;
+
+        // ── Tagged generations (lucivy 4.4–4.6) ────────────────────────
+        // An index committed by generations follows its caller's own commits:
+        // commit_tagged(g) makes generation g, strictly above the current one;
+        // the caller notes g durably on its side, then release_below(g) frees
+        // the generations below. After a crash or a failed commit_tagged,
+        // revert_to(g) brings the index back to the generation the caller kept.
+        // On a tagged index commit() is refused: use commit_keeping_generation()
+        // for a commit that makes no new generation (a maintenance).
+
+        // Commit the pending changes as generation g.
+        fn commit_tagged(self: &LucivyIndex, g: u64) -> Result<()>;
+
+        // Commit the pending changes under the current generation (no new one).
+        fn commit_keeping_generation(self: &LucivyIndex) -> Result<()>;
+
+        // Bring the index back to the kept generation g, bit for bit. Refused
+        // with uncommitted changes: rollback() them first.
+        fn revert_to(self: &LucivyIndex, g: u64) -> Result<()>;
+
+        // Free every kept generation below g (never g itself).
+        fn release_below(self: &LucivyIndex, g: u64) -> Result<()>;
+
+        // The generations kept, and the current one. An error names a shard
+        // that is not where its generation says (a commit or revert cut by a
+        // crash): revert_to the generation the caller keeps.
+        fn tagged_generations(self: &LucivyIndex) -> Result<TaggedGenerations>;
+
+        // Whether this index commits by tagged generations.
+        fn is_tagged(self: &LucivyIndex) -> Result<bool>;
+
+        // The tagged generations of the index at path, read without opening it
+        // (no writer, no lock): what a caller checks at its own start.
+        fn lucivy_tagged_generations_at(path: &str) -> Result<TaggedGenerations>;
 
         // Flush any pending writes and release the writer lock.
         // The index data remains on disk and can be re-opened with lucivy_open().
@@ -800,13 +838,34 @@ impl LucivyIndex {
         self.handle()?.commit()
     }
 
-    /// Honest stub: the sharded handle has no rollback. Nothing is discarded;
-    /// queued documents still land at the next commit or auto-flush.
+    /// Drops every change not yet committed (`ShardedHandle::discard_uncommitted`, lucivy 4.6).
     fn rollback(&self) -> Result<(), String> {
-        self.handle()?;
-        Err("rollback is not supported on ShardedHandle: nothing was discarded, \
-             pending documents will land at the next commit"
-            .to_string())
+        self.handle()?.discard_uncommitted()
+    }
+
+    fn commit_tagged(&self, g: u64) -> Result<(), String> {
+        self.handle()?.commit_tagged(g)
+    }
+
+    fn commit_keeping_generation(&self) -> Result<(), String> {
+        self.handle()?.commit_keeping_generation()
+    }
+
+    fn revert_to(&self, g: u64) -> Result<(), String> {
+        self.handle()?.revert_to(g)
+    }
+
+    fn release_below(&self, g: u64) -> Result<(), String> {
+        self.handle()?.release_below(g)
+    }
+
+    fn tagged_generations(&self) -> Result<ffi::TaggedGenerations, String> {
+        let (generations, current) = self.handle()?.tagged_generations()?;
+        Ok(ffi::TaggedGenerations { generations, current })
+    }
+
+    fn is_tagged(&self) -> Result<bool, String> {
+        Ok(self.handle()?.is_tagged())
     }
 
     fn close(&self) -> Result<(), String> {
@@ -974,6 +1033,11 @@ impl LucivyIndex {
 }
 
 // ── Merge stats (free-standing) ───────────────────────────────────────────
+
+fn lucivy_tagged_generations_at(path: &str) -> Result<ffi::TaggedGenerations, String> {
+    let (generations, current) = lucivy_core::tagged::tagged_generations_at(path)?;
+    Ok(ffi::TaggedGenerations { generations, current })
+}
 
 fn lucivy_merge_stats(stats_json_list: &[String]) -> Result<String, String> {
     let parsed: Vec<lucivy_core::bm25_global::ExportableStats> = stats_json_list
@@ -1964,6 +2028,40 @@ mod tests {
         assert!(idx.compact(usize::MAX).is_ok());
         assert!(idx.index_bytes() > 0);
         idx.close().unwrap();
+    }
+
+    /// **The tagged generations through the bridge** (lucivy 4.6.3): a caller's commit makes a generation, a failed
+    /// transaction is rolled back, a revert brings the index back bit for bit, and the generations are read without
+    /// opening the index.
+    #[test]
+    fn tagged_generations_through_the_bridge() {
+        let dir = TempDir::new("tagged");
+        let idx = lucivy_create(&dir.path(), SCHEMA, 2).unwrap();
+        assert!(!idx.is_tagged().unwrap());
+        idx.add(1, r#"{"title":"a","body":"mutex lock"}"#).unwrap();
+        idx.commit_tagged(1).unwrap();
+        assert!(idx.is_tagged().unwrap());
+        assert!(idx.commit().is_err(), "a plain commit is refused on a tagged index");
+        idx.add(2, r#"{"title":"b","body":"mutex unlock"}"#).unwrap();
+        idx.commit_tagged(2).unwrap();
+        let at = idx.tagged_generations().unwrap();
+        assert_eq!((at.generations.clone(), at.current), (vec![1, 2], 2));
+        // A transaction of the caller that rolls back: nothing of it reaches generation 3.
+        idx.add(3, r#"{"title":"c","body":"mutex rolled back"}"#).unwrap();
+        idx.rollback().unwrap();
+        idx.commit_keeping_generation().unwrap();
+        assert_eq!(idx.num_docs(), 2);
+        // Back to 1: the document of generation 2 is gone.
+        idx.revert_to(1).unwrap();
+        assert_eq!(idx.num_docs(), 1);
+        let hits = idx.search(r#"{"type":"contains","field":"body","value":"mutex"}"#, 10).unwrap();
+        assert_eq!(hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(), vec![1]);
+        idx.add(4, r#"{"title":"d","body":"mutex again"}"#).unwrap();
+        idx.commit_tagged(2).unwrap();
+        idx.release_below(2).unwrap();
+        idx.close().unwrap();
+        let read = lucivy_tagged_generations_at(&dir.path()).unwrap();
+        assert_eq!((read.generations, read.current), (vec![2], 2), "read without opening");
     }
 
     /// **`rollback` drops what was not committed** (lucivy 4.6.3): it was a stub that always failed and discarded

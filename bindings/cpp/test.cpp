@@ -207,6 +207,27 @@ int main() {
             printf("Sharded snapshot OK: %lu docs\n", sidx2->num_docs());
         }
 
+        // Phase 5b: tagged generations, as a host engine commits by its own transactions
+        {
+            printf("\n--- Tagged generations ---\n");
+            auto tpath = (tmp / "tagged").string();
+            auto t = lucivy::lucivy_create(tpath, R"([{"name": "body", "type": "text"}])", 2);
+            t->add(1, R"({"body": "graph node one"})");
+            t->commit_tagged(1);
+            t->add(2, R"({"body": "graph node two"})");
+            t->commit_tagged(2);
+            t->add(3, R"({"body": "graph node rolled back"})");
+            t->rollback();
+            auto g = t->tagged_generations();
+            assert(g.current == 2 && g.generations.size() == 2);
+            t->revert_to(1);
+            assert(t->num_docs() == 1);
+            t->close();
+            auto read = lucivy::lucivy_tagged_generations_at(tpath);
+            assert(read.current == 1);
+            printf("Tagged: generation %lu kept, %zu generations\n", (unsigned long)read.current, read.generations.size());
+        }
+
         // Phase 6: playground .luce import
         {
             auto luce_path = fs::current_path() / "playground" / "dataset.luce";
