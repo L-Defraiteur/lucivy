@@ -1,8 +1,15 @@
-# lucivy-wasm 4.6.2
+# lucivy-wasm 4.6.3
 
 **One index answers every question, and every answer is checked.** The default index answers exact substrings, matches across separators, typos across token boundaries, regular expressions and two-character needles — with BM25 and the exact bytes of every match — and nothing to configure per question; the ground-truth harness compares every answer to a scan of the files. In the browser — the same engine as the native bindings, built with emscripten: **threads** (pthreads over SharedArrayBuffer), OPFS persistence, snapshot import. Runs in a Web Worker. MIT.
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — it clones lucivy's own source from GitHub and indexes it in your browser.
+
+### What's new in 4.6.3
+
+- **Fix: `close()` after a tagged commit cut before the root** leaves the shard ahead as it is, as a death would, and
+  says so; it used to commit it under the current generation, and the document of the failed commit stayed served.
+- **The C++ binding speaks tagged generations** (`commit_tagged`, `revert_to`, `tagged_generations`, …), and its
+  `rollback()` now drops what was not committed.
 
 ### What's new in 4.6.2
 

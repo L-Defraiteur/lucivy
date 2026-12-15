@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="lucivy" width="160">
 </p>
 
-# lucivy 4.6.2
+# lucivy 4.6.3
 
 [![PyPI](https://img.shields.io/pypi/v/lucivy?label=PyPI&color=blue)](https://pypi.org/project/lucivy/)
 [![npm](https://img.shields.io/npm/v/lucivy?label=npm&color=cb3837)](https://www.npmjs.com/package/lucivy)
@@ -34,6 +34,13 @@ lucivy's own source from GitHub and indexes it in your browser in a few seconds.
 tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
+
+### What's new in 4.6.3
+
+- **Fix: `close()` after a tagged commit cut before the root** leaves the shard ahead as it is, as a death would, and
+  says so; it used to commit it under the current generation, and the document of the failed commit stayed served.
+- **The C++ binding speaks tagged generations** (`commit_tagged`, `revert_to`, `tagged_generations`, …), and its
+  `rollback()` now drops what was not committed.
 
 ### What's new in 4.6.2
 
@@ -305,7 +312,7 @@ A patch release that fixes concurrency between searches and writes. The index fo
   3.0.x does not open a 4.0 index; the first commit in 4.0 converts without
   return.
 - One version number for the whole workspace: `ld-lucivy`, `lucivy-core`,
-  `luciole`, `lucistore`, `sparse-vector` and the four bindings are all 4.6.2.
+  `luciole`, `lucistore`, `sparse-vector` and the four bindings are all 4.6.3.
 
 3.0.x brought SFX v3 (exact byte spans on every query mode), boolean syntax,
 Jaro-Winkler, query warnings, bring-your-own-storage in every binding, snapshots

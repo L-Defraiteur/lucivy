@@ -1,3 +1,19 @@
+Lucivy 4.6.3 — 15 December 2026
+===============================
+
+- **Fix: `close()` after a tagged commit cut before the root.** A `commit_tagged(g)` that failed after some shards
+  committed `g` and before the root named it leaves those shards ahead. `close()` used to commit every shard under the
+  current generation `g - 1`; the shard holding the document of the failed commit then said `g - 1`,
+  `tagged_generations` saw nothing wrong, and the document stayed served under a generation the caller never validated
+  with it. `close()` now leaves such a shard as it is, as a death would, and returns an error naming it; reopened,
+  `tagged_generations` says it, and `revert_to` brings it back. Witness
+  `a_close_after_a_tagged_commit_cut_before_the_root_leaves_the_shard_ahead` (feature `failpoints`).
+- **The C++ binding speaks tagged generations**: `commit_tagged`, `commit_keeping_generation`, `revert_to`,
+  `release_below`, `tagged_generations`, `is_tagged`, and `lucivy_tagged_generations_at(path)` without opening the
+  index. Its `rollback()` now drops the changes not yet committed (it was a stub that always failed). What a host
+  engine needs to keep an index in step with its own transactions (rag3db's full-text extension).
+- Tests: the repository corpus is Kuzu pinned at `v0.11.3`, in place of a repository that went private.
+
 Lucivy 4.6.2 — 5 December 2026
 ==============================
 
