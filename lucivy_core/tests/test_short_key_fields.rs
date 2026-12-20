@@ -79,8 +79,17 @@ fn short_keys_behave_as_written_down() {
     let jaro = ids(&handle, q("fuzzy", "trvl", serde_json::json!({"fuzzy_metric": "jaro_winkler", "min_similarity": 0.85})));
     println!("▸ fuzzy d=1 → {fuzzy:?} ; anchored and exact d=1 → {anchored:?} ; jaro_winkler 0.85 → {jaro:?}");
 
-    // Written down once observed (see the printed lines).
-    assert!(sub.contains(&1) && sub.contains(&2) && sub.contains(&3) && sub.contains(&5), "contains finds substrings");
+    // Written down as observed on 21 December 2026 (lucivy 4.6.3).
+    // 1. Digits and letters stay one token: « q7zk » is found whole, « zk » is not a token of it.
+    assert_eq!(whole, vec![6], "a key mixing digits and letters is one token");
+    assert!(piece.is_empty(), "the tokenizer does not cut between digits and letters");
+    // 2. `contains` finds substrings, inside a token too.
+    assert_eq!(sub, vec![1, 2, 3, 5], "contains finds substrings");
+    // 3. `term` finds the whole token only.
     assert_eq!(exact, vec![1], "term finds the whole token");
-    assert!(!fuzzy.contains(&7) && !anchored.contains(&7) && !jaro.contains(&7), "nothing far is found");
+    // 4. A distance works on substrings, and `anchor_start` with `exact_match` does not narrow it to the whole token:
+    // « xtrvly » (5) holds « trvl » inside a longer token and is found by every form; `jaro_winkler` too.
+    for (form, found) in [("fuzzy", &fuzzy), ("anchored and exact", &anchored), ("jaro_winkler", &jaro)] {
+        assert_eq!(found, &vec![1, 2, 3, 4, 5], "{form}: the neighbours at one edit, and the token that holds the key");
+    }
 }
