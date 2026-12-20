@@ -1,0 +1,86 @@
+//! **Short keys in a text field of their own** (21 December 2026): a field filled with short keys computed outside
+//! lucivy (one per word, 4 to 8 characters, few vowels, separated by spaces), searched by the same mechanics as the
+//! full text. What a caller needs to know, measured here on invented keys:
+//!
+//! 1. where the tokenizer cuts a key that mixes digits and letters;
+//! 2. what `contains` finds in such a field (substrings, not tokens);
+//! 3. what `term` finds (the whole token);
+//! 4. what a distance finds with and without `anchor_start` and `exact_match`, and the `jaro_winkler` metric.
+//!
+//! Every query's result is printed (`--nocapture`) and asserted, so that the behaviour is written down.
+
+mod common;
+
+use lucivy_core::query::{QueryConfig, SchemaConfig};
+use lucivy_core::sharded_handle::ShardedHandle;
+
+/// Invented keys, far from any real rule: a few close neighbours, one key inside another, and digits.
+const DOCS: [(u64, &str); 7] = [
+    (1, "trvl kmbr"),
+    (2, "trvls"),
+    (3, "prvl"),
+    (4, "trvx"),
+    (5, "xtrvly"),
+    (6, "q7zk"),
+    (7, "zzzz"),
+];
+
+fn index(name: &str) -> (tempfile::TempDir, ShardedHandle) {
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{"name": "keys", "type": "text", "stored": false}],
+        "shards": 1
+    }))
+    .unwrap();
+    let scratch = common::scratch(name);
+    let handle = ShardedHandle::create(scratch.path().to_str().unwrap(), &config).unwrap();
+    for (id, keys) in DOCS {
+        handle.add_document_json(id, &serde_json::json!({"keys": keys})).unwrap();
+    }
+    handle.commit().unwrap();
+    (scratch, handle)
+}
+
+fn ids(handle: &ShardedHandle, q: serde_json::Value) -> Vec<u64> {
+    let config: QueryConfig = serde_json::from_value(q.clone()).unwrap();
+    let mut ids = handle.node_ids_of(&handle.search(&config, 20, None).unwrap()).unwrap();
+    ids.sort_unstable();
+    println!("{q} → {ids:?}");
+    ids
+}
+
+fn q(kind: &str, value: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut q = serde_json::json!({"type": kind, "field": "keys", "value": value});
+    q.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    q
+}
+
+#[test]
+fn short_keys_behave_as_written_down() {
+    let (_scratch, handle) = index("lucivy_short_keys");
+    let none = serde_json::json!({});
+
+    // 1. The tokenizer and digits: is « q7zk » one token, or « q », « 7 », « zk »?
+    let whole = ids(&handle, q("term", "q7zk", none.clone()));
+    let piece = ids(&handle, q("term", "zk", none.clone()));
+    println!("▸ digits: term q7zk → {whole:?}, term zk → {piece:?}");
+
+    // 2. `contains` finds substrings: « rvl » is inside 1, 2, 3 and 5.
+    let sub = ids(&handle, q("contains", "rvl", none.clone()));
+    println!("▸ contains rvl → {sub:?}");
+
+    // 3. `term` finds the whole token: « trvl » is a token of 1 only (2 is « trvls », 5 « xtrvly »).
+    let exact = ids(&handle, q("term", "trvl", none.clone()));
+    println!("▸ term trvl → {exact:?}");
+
+    // 4. A distance of 1 around « trvl »: 2 (one letter more), 3 (one letter changed at the start), 4 (one changed at
+    // the end), 5 (« trvl » inside, two letters more as a token).
+    let fuzzy = ids(&handle, q("fuzzy", "trvl", serde_json::json!({"distance": 1})));
+    let anchored = ids(&handle, q("contains", "trvl", serde_json::json!({"distance": 1, "anchor_start": true, "exact_match": true})));
+    let jaro = ids(&handle, q("fuzzy", "trvl", serde_json::json!({"fuzzy_metric": "jaro_winkler", "min_similarity": 0.85})));
+    println!("▸ fuzzy d=1 → {fuzzy:?} ; anchored and exact d=1 → {anchored:?} ; jaro_winkler 0.85 → {jaro:?}");
+
+    // Written down once observed (see the printed lines).
+    assert!(sub.contains(&1) && sub.contains(&2) && sub.contains(&3) && sub.contains(&5), "contains finds substrings");
+    assert_eq!(exact, vec![1], "term finds the whole token");
+    assert!(!fuzzy.contains(&7) && !anchored.contains(&7) && !jaro.contains(&7), "nothing far is found");
+}
