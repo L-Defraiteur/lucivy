@@ -25,7 +25,7 @@ pub struct ChunkMeta {
 /// # Examples
 ///
 /// ```rust
-/// use ld_lucivy::tokenizer::equal_chunk::{EqualChunkTokenizer, segment_and_chunk, DEFAULT_MAX_TOKEN};
+/// use ld_lucivy::tokenizer::equal_chunk::{segment_and_chunk, DEFAULT_MAX_TOKEN};
 ///
 /// let chunks = segment_and_chunk("mutex_lock", DEFAULT_MAX_TOKEN);
 /// assert_eq!(chunks.len(), 2);
