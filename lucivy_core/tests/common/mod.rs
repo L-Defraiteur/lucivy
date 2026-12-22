@@ -111,6 +111,25 @@ pub fn report_path(name: &str) -> std::path::PathBuf {
     dir.join(name)
 }
 
+/// **The kernel corpus** (22 December 2026): `LUCIVY_KERNEL_CORPUS` wins; then `/tmp/lucivy-cmp` when it is there; then
+/// `~/lucivy_bench/linux-7.2`, where the recipe puts the clone (a reboot empties `/tmp`, not the clone). When none is
+/// there, `/tmp/lucivy-cmp`, and `usable` says what to do.
+pub fn kernel_corpus() -> String {
+    if let Ok(root) = std::env::var("LUCIVY_KERNEL_CORPUS") {
+        return root;
+    }
+    if std::path::Path::new("/tmp/lucivy-cmp").exists() {
+        return "/tmp/lucivy-cmp".to_string();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let clone = std::path::PathBuf::from(home).join("lucivy_bench").join("linux-7.2");
+        if clone.exists() {
+            return clone.display().to_string();
+        }
+    }
+    "/tmp/lucivy-cmp".to_string()
+}
+
 /// Corpus roots tests read and never write (see `recipe`).
 pub const CORPUS_ROOTS: &[&str] = &[
     "/tmp/lucivy-cmp", "/tmp/lucivy-cmp-90k", "/tmp/rag3db-bench", "/tmp/linux-bench",

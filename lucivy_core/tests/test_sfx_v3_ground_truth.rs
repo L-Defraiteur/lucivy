@@ -25,8 +25,11 @@ const DEFAULT_REPO_PATH: &str = "/tmp/rag3db-bench";
 /// Corpus root. Override with `V3_CORPUS=/path/to/tree` to run the same checks at
 /// a different scale — 5k documents is small enough that timings and error counts
 /// say little about behaviour on a real index.
+/// Without `V3_CORPUS`, the repository corpus already in the cache (`common::repo_corpus_if_present`), then the old path.
 fn repo_path() -> String {
-    std::env::var("V3_CORPUS").unwrap_or_else(|_| DEFAULT_REPO_PATH.to_string())
+    std::env::var("V3_CORPUS").ok()
+        .or_else(|| common::repo_corpus_if_present().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| DEFAULT_REPO_PATH.to_string())
 }
 
 /// Cap on documents collected. `V3_MAX_DOCS` overrides the per-test default.

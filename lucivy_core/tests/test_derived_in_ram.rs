@@ -17,7 +17,8 @@ use lucivy_core::query::{self, QueryConfig, SchemaConfig};
 const RX: u8 = 255;
 
 fn corpus(max: usize) -> Vec<(String, String)> {
-    let root = Path::new("/tmp/lucivy-cmp");
+    let kernel = common::kernel_corpus();
+    let root = Path::new(&kernel);
     let mut files = Vec::new();
     if root.exists() {
         let walked = common::corpus::walk(root, &common::corpus::Rules {
@@ -33,7 +34,7 @@ fn corpus(max: usize) -> Vec<(String, String)> {
         eprintln!("{}", walked.report(root));
         files = walked.files;
     }
-    if !common::usable("/tmp/lucivy-cmp", files.len(), 50, "a synthetic corpus") {
+    if !common::usable(&kernel, files.len(), 50, "a synthetic corpus") {
         let vocab = ["mutex_lock", "mutex_unlock", "spin_lock_irqsave", "sched_setscheduler", "printk", "schedule",
                      "register_device", "kmalloc(sizeof(*p), GFP_KERNEL)", "return -EINVAL;", "if (!ptr)", "struct file *f",
                      "可以理可以理可以理解。", "déjà vu"];
