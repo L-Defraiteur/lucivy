@@ -49,7 +49,8 @@ fn index(name: &str, positions: bool, s: &str) -> (tempfile::TempDir, ShardedHan
     let long_word = invented(300);
     let mut id = 10u64;
     for round in 0..8 {
-        pieces.rotate_left(round * 7 % pieces.len());
+        let shift = round * 7 % pieces.len();
+        pieces.rotate_left(shift);
         let text = format!("{} {long_word}", pieces.join(" "));
         handle.add_document_json(id, &serde_json::json!({"content": text})).unwrap();
         id += 1;
