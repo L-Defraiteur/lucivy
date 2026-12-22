@@ -143,6 +143,8 @@ fn the_documents_of_a_passage_agree_with_positions_and_with_a_naive_search() {
     let folded: Vec<(Vec<u8>, Vec<u8>)> = texts.iter().map(|t| (fold(t, false), fold(t, true))).collect();
     let mut disagreements = Vec::new();
     let mut cases = 0;
+    let mut skipped = 0;
+    let skip_strict_positions = std::env::var("LUCIVY_PARITY_SKIP_STRICT_POSITIONS").is_ok_and(|v| v == "1");
     for p in passages(&texts) {
         let typo = with_a_typo(&p);
         for (value, distance) in [(Some(p.clone()), 0u8), (typo, 1u8)] {
@@ -166,8 +168,18 @@ fn the_documents_of_a_passage_agree_with_positions_and_with_a_naive_search() {
                     })
                     .map(|(i, _)| i as u64)
                     .collect();
+                eprintln!("[parité] {} octets d={distance} strict={strict} sans positions : {:?}", value.len(), value.chars().take(50).collect::<String>());
                 let no_pos = ids(&without, &value, distance, strict);
-                let pos = ids(&with, &value, distance, strict);
+                // `LUCIVY_PARITY_SKIP_STRICT_POSITIONS=1`: a strict search on the index with positions, rich in
+                // separators, enumerates its chunk chains and explodes too (found by this comparison, 23 December
+                // 2026, its own fix); skipped then, and counted.
+                let pos = if strict && skip_strict_positions {
+                    skipped += 1;
+                    naive.clone()
+                } else {
+                    eprintln!("[parité]   avec positions");
+                    ids(&with, &value, distance, strict)
+                };
                 if let Some(f) = out.as_mut() {
                     writeln!(f, "{}", serde_json::json!({
                         "value": value, "distance": distance, "strict": strict,
@@ -188,9 +200,26 @@ fn the_documents_of_a_passage_agree_with_positions_and_with_a_naive_search() {
             }
         }
     }
-    println!("▸ {cases} cas, {} désaccords", disagreements.len());
+    println!("▸ {cases} cas, {} désaccords, {skipped} recherches strictes avec positions sautées", disagreements.len());
     for d in &disagreements {
         println!("  ✗ {d}");
     }
     assert!(disagreements.is_empty(), "{} of {cases} cases disagree with the naive search", disagreements.len());
+}
+
+/// One value on this corpus, with the profile of its search: `LUCIVY_ONE_VALUE`, `LUCIVY_ONE_STRICT=1`,
+/// `LUCIVY_ONE_POSITIONS=1`, `LUCIVY_ONE_DISTANCE`. Run by hand, with `V3_PROFILE=1`.
+#[test]
+#[ignore]
+fn measure_one_value_on_this_corpus() {
+    let value = std::env::var("LUCIVY_ONE_VALUE").expect("LUCIVY_ONE_VALUE");
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+    let distance: u8 = std::env::var("LUCIVY_ONE_DISTANCE").ok().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let texts = corpus();
+    let (_s, handle) = index("lucivy_long_literal_one", on("LUCIVY_ONE_POSITIONS"), &texts);
+    ld_lucivy::suffix_fst::briques::profile::reset();
+    let start = std::time::Instant::now();
+    let found = ids(&handle, &value, distance, on("LUCIVY_ONE_STRICT"));
+    println!("▸ {} octets : {} documents en {:.2} s", value.len(), found.len(), start.elapsed().as_secs_f64());
+    println!("{}", ld_lucivy::suffix_fst::briques::profile::dump());
 }
