@@ -101,6 +101,9 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn the_cuts_are_not_enumerated(positions: bool, max_steps: u64) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // Under `LUCIVY_CHAIN_PARITY=1` the index without positions enumerates the chains again to compare: the steps
+    // counted are the check's, not the search's.
+    let max_steps = if std::env::var("LUCIVY_CHAIN_PARITY").is_ok_and(|v| v == "1") { u64::MAX } else { max_steps };
     // The counters are read once per process: on before the first search.
     std::env::set_var("V3_PROFILE", "1");
     // Words of code glued into one value of 38 letters: every way of cutting it into chunks of the corpus was a
