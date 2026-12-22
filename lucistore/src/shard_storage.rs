@@ -72,8 +72,7 @@ impl ShardStorage for FsShardStorage {
     }
 
     fn write_root_file(&self, name: &str, data: &[u8]) -> Result<(), String> {
-        std::fs::write(self.base_path.join(name), data)
-            .map_err(|e| format!("cannot write {name}: {e}"))
+        write_durably(&self.base_path.join(name), data).map_err(|e| format!("cannot write {name}: {e}"))
     }
 
     fn read_root_file(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -84,6 +83,40 @@ impl ShardStorage for FsShardStorage {
     fn root_file_exists(&self, name: &str) -> bool {
         self.base_path.join(name).exists()
     }
+}
+
+/// **Writes a file whole and durably** (lucivy 4.7.0): to a temporary file beside it, synced, renamed over the old
+/// one, then the directory synced. A reader, or the next process after a death or a power cut, sees the old content or
+/// the new one, never a part. The root files of an index go this way: `_generations.json`, the authority of its tagged
+/// generations, used to be rewritten in place.
+pub fn write_durably(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_whole(path, data, true)
+}
+
+/// [`write_durably`] without the syncs: whole, but a power cut may lose it. For a write whose sync is deferred to a
+/// later durable point.
+pub fn write_whole_unsynced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_whole(path, data, false)
+}
+
+fn write_whole(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory"))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        if sync {
+            f.sync_data()?;
+        }
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(not(windows))]
+    if sync {
+        std::fs::File::open(dir)?.sync_data()?;
+    }
+    Ok(())
 }
 
 /// BlobStore-backed shard storage.

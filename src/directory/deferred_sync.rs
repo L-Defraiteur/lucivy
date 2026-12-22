@@ -71,7 +71,7 @@ fn deferring_root(map: &BTreeMap<PathBuf, Root>, path: &Path) -> Option<PathBuf>
 }
 
 /// Whether a write at `path` defers its sync now; if so, it is remembered (the file, and its directory).
-pub(crate) fn defer_file(path: &Path) -> io::Result<bool> {
+pub fn defer_file(path: &Path) -> io::Result<bool> {
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     let Some(root) = deferring_root(&map, path) else { return Ok(false) };
     let r = map.get_mut(&root).expect("the root just found");

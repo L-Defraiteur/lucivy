@@ -174,12 +174,19 @@ impl ShardStorage for FsShardStorage {
     fn write_root_file(&self, name: &str, data: &[u8]) -> Result<(), String> {
         let path = Path::new(&self.base_path).join(name);
         if let Some(cut) = cut_root_write_in_the_middle(name) {
-            // The death in the middle of the write: what reaches the disk is what the write had written by then.
-            let _ = std::fs::write(&path, &data[..data.len() / 2]);
+            // The death in the middle of the write: what reaches the disk is what the write had written by then — in
+            // the temporary file, never in the file in place.
+            let _ = std::fs::write(Path::new(&self.base_path).join(format!(".{name}.{}.tmp", std::process::id())), &data[..data.len() / 2]);
             return Err(cut);
         }
-        std::fs::write(&path, data)
-            .map_err(|e| format!("cannot write {name}: {e}"))
+        // Whole and durable; whole only when a visible commit defers its syncs (synced at the next durable point).
+        let deferred = ld_lucivy::directory::deferred_sync::defer_file(&path).map_err(|e| format!("cannot write {name}: {e}"))?;
+        if deferred {
+            lucistore::shard_storage::write_whole_unsynced(&path, data)
+        } else {
+            lucistore::shard_storage::write_durably(&path, data)
+        }
+        .map_err(|e| format!("cannot write {name}: {e}"))
     }
 
     fn read_root_file(&self, name: &str) -> Result<Vec<u8>, String> {
