@@ -23,7 +23,7 @@ fn measure_the_memory_of_a_fuzzy_contains_on_a_real_index() {
     let Ok(path) = std::env::var("LUCIVY_MEM_INDEX") else {
         panic!("LUCIVY_MEM_INDEX names the copy of an index to measure on");
     };
-    let value = std::env::var("LUCIVY_MEM_VALUE").expect("LUCIVY_MEM_VALUE: the searched text");
+    let value = std::env::var("LUCIVY_MEM_VALUE").unwrap_or_default();
     let distance: u8 = std::env::var("LUCIVY_MEM_DISTANCE").ok().and_then(|d| d.parse().ok()).unwrap_or(1);
     let fields: Vec<String> = std::env::var("LUCIVY_MEM_FIELDS")
         .unwrap_or_else(|_| "content,docstring,name".into())
@@ -31,10 +31,15 @@ fn measure_the_memory_of_a_fuzzy_contains_on_a_real_index() {
         .map(str::to_string)
         .collect();
     let handle = ShardedHandle::open(&path).expect("open the copy");
-    let query: QueryConfig = serde_json::from_value(serde_json::json!({
-        "type": "contains", "fields": fields, "value": value, "distance": distance,
-    }))
-    .unwrap();
+    // `LUCIVY_MEM_QUERY`: a whole query, as a caller sends it (one exact `contains` per word and field in a `should`,
+    // for example); else one `contains` of the value over the fields.
+    let query: QueryConfig = match std::env::var("LUCIVY_MEM_QUERY") {
+        Ok(json) => serde_json::from_str(&json).expect("LUCIVY_MEM_QUERY is a query"),
+        Err(_) => serde_json::from_value(serde_json::json!({
+            "type": "contains", "fields": fields, "value": value, "distance": distance,
+        }))
+        .unwrap(),
+    };
     let before = peak_mib();
     for round in 1..=2 {
         let start = std::time::Instant::now();
