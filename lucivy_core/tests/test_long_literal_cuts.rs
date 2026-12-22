@@ -96,7 +96,11 @@ fn found(handle: &ShardedHandle, value: &str, distance: u8) -> (Vec<u64>, u64) {
 /// `max_steps`: the walk steps allowed. Without positions the index wants only the chains' documents, and takes their
 /// union offset by offset: no step at all (954 before, on this corpus). With positions the chains are resolved one by
 /// one and still walked; the bound there is the corpus's, not a fix.
+/// The profile counters are the process's: the two witnesses run one after the other.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn the_cuts_are_not_enumerated(positions: bool, max_steps: u64) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // The counters are read once per process: on before the first search.
     std::env::set_var("V3_PROFILE", "1");
     // Words of code glued into one value of 38 letters: every way of cutting it into chunks of the corpus was a
