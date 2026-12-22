@@ -97,7 +97,8 @@ fn short_keys_behave_as_written_down() {
 /// **The document frequencies of the prescan** (21 December 2026, for an idf over the whole index): `export_stats`
 /// prescans a query without scoring it, and its `contains_doc_freqs` gives, per query text, how many documents the
 /// query finds. Written down: a `term` counts the documents holding the whole token, a `contains` those holding it as
-/// a substring; a `boolean` of `term`s in `should` gives every word's frequency in one call.
+/// a substring; a `boolean` of `term`s in `should` gives every word's frequency in one call. The key is
+/// `<field id>:<lowercased text>` (here `1:trvl`), not the text alone.
 #[test]
 fn the_prescan_counts_what_the_query_finds() {
     let (_scratch, handle) = index("lucivy_short_keys_prescan");
@@ -107,15 +108,19 @@ fn the_prescan_counts_what_the_query_finds() {
         println!("{q} → total {} ; contains_doc_freqs {:?}", s.total_num_docs, s.contains_doc_freqs);
         s
     };
+    // The frequency of `word` in a prescan, whatever the field id in front of it.
+    let df = |s: &lucivy_core::bm25_global::ExportableStats, word: &str| -> Option<u64> {
+        s.contains_doc_freqs.iter().find(|(k, _)| k.rsplit_once(':').map(|(_, w)| w) == Some(word)).map(|(_, n)| *n)
+    };
     let none = serde_json::json!({});
     let term = stats(q("term", "trvl", none.clone()));
     let contains = stats(q("contains", "trvl", none.clone()));
     assert_eq!(term.total_num_docs, DOCS.len() as u64, "total_num_docs is the index's");
-    assert_eq!(term.contains_doc_freqs.get("trvl"), Some(&1), "a term counts the whole token only: {:?}", term.contains_doc_freqs);
-    assert_eq!(contains.contains_doc_freqs.get("trvl"), Some(&3), "a contains counts the substring: {:?}", contains.contains_doc_freqs);
+    assert_eq!(df(&term, "trvl"), Some(1), "a term counts the whole token only: {:?}", term.contains_doc_freqs);
+    assert_eq!(df(&contains, "trvl"), Some(3), "a contains counts the substring: {:?}", contains.contains_doc_freqs);
     let both = stats(serde_json::json!({"type": "boolean", "should": [q("term", "trvl", none.clone()), q("term", "kmbr", none.clone())]}));
-    assert_eq!(both.contains_doc_freqs.get("trvl"), Some(&1), "one call, every word: {:?}", both.contains_doc_freqs);
-    assert_eq!(both.contains_doc_freqs.get("kmbr"), Some(&1), "one call, every word: {:?}", both.contains_doc_freqs);
+    assert_eq!(df(&both, "trvl"), Some(1), "one call, every word: {:?}", both.contains_doc_freqs);
+    assert_eq!(df(&both, "kmbr"), Some(1), "one call, every word: {:?}", both.contains_doc_freqs);
 }
 
 /// **What a prescan costs** (a measure, `--ignored`): a word in every document of 20 000, against a word in one.
@@ -140,7 +145,14 @@ fn measure_the_prescan_of_a_word_in_every_document() {
         let t = std::time::Instant::now();
         let mut df = 0;
         for _ in 0..20 {
-            df = *handle.export_stats(&config).unwrap().contains_doc_freqs.get(word).unwrap_or(&0);
+            df = handle
+                .export_stats(&config)
+                .unwrap()
+                .contains_doc_freqs
+                .iter()
+                .find(|(k, _)| k.rsplit_once(':').map(|(_, w)| w) == Some(word))
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
         }
         println!("MESURE pré-balayage de « {word} » : {df} documents sur 20 000, {:.3} ms par appel", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
     }
