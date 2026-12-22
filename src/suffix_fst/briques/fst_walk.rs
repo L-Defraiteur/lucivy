@@ -25,7 +25,6 @@ use crate::suffix_fst::builder_v3::{
     ParentEntryV3, MAX_OVERLAP_BYTES, SI_STRIPPED_PREFIX,
 };
 use crate::suffix_fst::file_v3::SfxFileReaderV3;
-use crate::DocId;
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -946,60 +945,6 @@ fn max_chain_depth(query: &str) -> usize {
 /// without counting its candidates first (see `build_chains_from_splits`).
 pub const PREFIX_ASSUMED_MAX_BYTES: usize = 2;
 
-/// The positions a chain prefix really occupies in this segment, followed as the
-/// chain grows (incident of 22 December 2026). Without it the chunk chains are
-/// every way of cutting the query into chunks of the vocabulary — a number
-/// exponential in the query's length, whether a text holds that sequence or
-/// not: 48 letters took a host past 24 GB, 40 letters 2.1 GB, 24 letters 0.4.
-/// With it a branch lives only while some (document, position) carries it,
-/// which is the strict posmap adjacency the chain resolver checks anyway
-/// (`resolve_chains_impl`, `StrictPosmap`): a chain it cuts is one that
-/// resolution would have dropped, so nothing found is lost, and the branches
-/// left are bounded by the real occurrences.
-pub struct ChainPruner<'a> {
-    /// Where the head ordinals sit.
-    pub resolver: &'a dyn crate::query::posting_resolver::PostingResolver,
-    /// The caller's document filter, as the chain resolution applies it.
-    pub filter_docs: Option<&'a dyn crate::query::posting_resolver::DocFilter>,
-    /// Which ordinal sits at each (document, position).
-    pub posmap: &'a crate::suffix_fst::posmap::PosMapReader<'a>,
-    /// The token texts a prefix alternative is tested on.
-    pub termtexts: Option<&'a TermTextsReaderV3<'a>>,
-}
-
-impl ChainPruner<'_> {
-    /// Where the head ordinal sits: (document, position).
-    fn head(&self, ordinal: u64) -> Vec<(DocId, u32)> {
-        super::resolve::resolve_alternatives(self.resolver, &[ordinal], self.filter_docs)
-            .into_iter()
-            .map(|e| (e.doc_id, e.token_index))
-            .collect()
-    }
-
-    /// The occurrences of `active` whose next position holds one of `wanted`.
-    fn step(&self, active: &[(DocId, u32)], wanted: &Alts) -> Vec<(DocId, u32)> {
-        active
-            .iter()
-            .filter_map(|&(doc, pos)| {
-                let ord = self.posmap.ordinal_at(doc, pos + 1)? as u64;
-                wanted.contains(ord, self.termtexts).then_some((doc, pos + 1))
-            })
-            .collect()
-    }
-}
-
-/// Build a chain from a list of initial splits using a given falling_walk function.
-///
-/// `filter_best_consumed`: if true, only keep sub_split ordinals with the same
-/// consumed as the best. Required for chunk pipeline (0x00/0x01) where marker
-/// entries create multi-parent nodes at different positions → different consumed.
-/// Not needed for word pipeline (0x02) where word-stripped entries have unique prefixes.
-/// `prefix_alts`: a position that swallows the whole remainder is an
-/// `Alts::Prefix` (tested on the text at resolution) instead of the list of
-/// the tokens starting with it. Only for a resolver with posmap and
-/// termtexts (and word_pos_map on the word pipeline). Chosen on a shard
-/// dictionary, where that list is the shard's and the one cell of a query's
-/// FST plan that no fan-out makes cheap.
 /// One chain position's next-token alternatives at a remainder: the ordinals,
 /// grouped by how much of the remainder each group consumes, with where the
 /// rest starts. Groups with different consumed are different branches.
@@ -1178,7 +1123,13 @@ pub fn chain_docs_union(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+// **Never enumerate the cuts of a query as independent paths** (the rule of 24 May 2026, lost twice, the second
+// time by the depth of 7 November: a host past 24 GB on 22 December). This builder makes one chain per way of cutting
+// the query into tokens, a number exponential in its length; it is only for the resolvers that check each chain on
+// positions, where a chain dies at its first wrong position. A caller that wants documents takes
+// `chain_docs_union`, offset by offset. The history, the measures and the tries put aside: rag3db,
+// `docs/lucivy/22-12-2026-la-recherche-d-une-longue-chaine/`; from this repository,
+// `docs/22-12-2026-la-recherche-d-une-longue-chaine/README.md`.
 fn build_chains_from_splits(
     reader: &SfxFileReaderV3,
     splits: &[SplitCandidateV3],
@@ -1187,7 +1138,6 @@ fn build_chains_from_splits(
     strict_sep_for_candidates: bool,
     filter_best_consumed: bool,
     prefix_alts: bool,
-    pruner: Option<&ChainPruner<'_>>,
 ) -> Vec<TokenChainV3> {
     let mut chains = Vec::new();
     let query_lower = query.to_lowercase();
@@ -1229,18 +1179,12 @@ fn build_chains_from_splits(
         }
 
         // Depth-first over the branches; `stack` holds (positions so far,
-        // remainder offset, depth, consumed by the last position, and under a
-        // pruner the occurrences that carry the positions so far).
+        // remainder offset, depth, consumed by the last position).
         let head: Vec<Alts> = vec![Alts::single(split.parent.raw_ordinal)];
-        let head_at = pruner.map(|p| std::rc::Rc::new(p.head(split.parent.raw_ordinal)));
-        if head_at.as_ref().is_some_and(|at| at.is_empty()) {
-            continue;
-        }
-        type Live = Option<std::rc::Rc<Vec<(DocId, u32)>>>;
-        let mut stack: Vec<(Vec<Alts>, usize, usize, usize, Live)> =
-            vec![(head, safe_start, 0, split.query_consumed, head_at)];
+        let mut stack: Vec<(Vec<Alts>, usize, usize, usize)> =
+            vec![(head, safe_start, 0, split.query_consumed)];
 
-        while let Some((positions, rem_off, depth, last_consumed, at)) = stack.pop() {
+        while let Some((positions, rem_off, depth, last_consumed)) = stack.pop() {
             if rem_off >= query_lower.len() {
                 chains.push(TokenChainV3 {
                     ordinals: positions,
@@ -1258,11 +1202,7 @@ fn build_chains_from_splits(
                 super::profile::bump(|c| &c.n_bcfs_fst_calls, 1);
                 slot.insert(swallowing_alts(reader, rem, strict_sep_for_candidates, prefix_alts));
             }
-            let swallow_lives = match (&fst_memo[&rem_off], pruner, &at) {
-                (Some(hit), Some(p), Some(at)) => !p.step(at, hit).is_empty(),
-                _ => true,
-            };
-            if let Some(hit) = fst_memo[&rem_off].as_ref().filter(|_| swallow_lives) {
+            if let Some(hit) = &fst_memo[&rem_off] {
                 // This position swallows the whole remainder — one branch,
                 // not the only one. The same text is chunked differently
                 // from one document to the next, so a key holding all of
@@ -1288,20 +1228,10 @@ fn build_chains_from_splits(
             }
             let groups = std::sync::Arc::clone(&walk_memo[&rem_off]);
             for (ords, consumed, rem_start) in groups.iter() {
-                let next_at = match (pruner, &at) {
-                    (Some(p), Some(at)) => {
-                        let next_at = p.step(at, ords);
-                        if next_at.is_empty() {
-                            continue;
-                        }
-                        Some(std::rc::Rc::new(next_at))
-                    }
-                    _ => None,
-                };
                 let mut positions = positions.clone();
                 positions.push(ords.clone());
                 let next = rem_off + snap_to_char_boundary(rem, *rem_start);
-                stack.push((positions, next, depth + 1, *consumed, next_at));
+                stack.push((positions, next, depth + 1, *consumed));
             }
         }
     }
@@ -1323,29 +1253,7 @@ pub fn cross_chunk_chain_v3(
     // so each segment builds its own (short) chains, in parallel, and the
     // FST work for a remainder is done once for the shard.
     let splits = falling_walk_chunks(reader, query);
-    build_chains_from_splits(reader, &splits, query, falling_walk_chunks, true, true, prefix_alts, None)
-}
-
-/// `cross_chunk_chain_v3` cut to the branches some text carries (see `ChainPruner`).
-pub fn cross_chunk_chain_pruned(
-    reader: &SfxFileReaderV3,
-    query: &str,
-    prefix_alts: bool,
-    pruner: Option<&ChainPruner<'_>>,
-) -> Vec<TokenChainV3> {
-    let splits = falling_walk_chunks(reader, query);
-    build_chains_from_splits(reader, &splits, query, falling_walk_chunks, true, true, prefix_alts, pruner)
-}
-
-/// `cross_chunk_chain_from_splits` cut to the branches some text carries (see `ChainPruner`).
-pub fn cross_chunk_chain_from_splits_pruned(
-    reader: &SfxFileReaderV3,
-    splits: &[SplitCandidateV3],
-    query: &str,
-    prefix_alts: bool,
-    pruner: Option<&ChainPruner<'_>>,
-) -> Vec<TokenChainV3> {
-    build_chains_from_splits(reader, splits, query, falling_walk_chunks, true, true, prefix_alts, pruner)
+    build_chains_from_splits(reader, &splits, query, falling_walk_chunks, true, true, prefix_alts)
 }
 
 /// Chunk chains from caller-chosen head splits (see `cross_chunk_chain_v3`).
@@ -1358,7 +1266,7 @@ pub fn cross_chunk_chain_from_splits(
     query: &str,
     prefix_alts: bool,
 ) -> Vec<TokenChainV3> {
-    build_chains_from_splits(reader, splits, query, falling_walk_chunks, true, true, prefix_alts, None)
+    build_chains_from_splits(reader, splits, query, falling_walk_chunks, true, true, prefix_alts)
 }
 
 /// Cross-word chains (partition 0x02).
@@ -1369,7 +1277,7 @@ pub fn cross_word_chain_v3(
     prefix_alts: bool,
 ) -> Vec<TokenChainV3> {
     let splits = falling_walk_words(reader, query);
-    build_chains_from_splits(reader, &splits, query, falling_walk_words, false, false, prefix_alts, None)
+    build_chains_from_splits(reader, &splits, query, falling_walk_words, false, false, prefix_alts)
 }
 
 /// Word chains from caller-chosen head splits (see
@@ -1383,7 +1291,7 @@ pub fn cross_word_chain_from_splits(
     query: &str,
     prefix_alts: bool,
 ) -> Vec<TokenChainV3> {
-    build_chains_from_splits(reader, splits, query, falling_walk_words, false, false, prefix_alts, None)
+    build_chains_from_splits(reader, splits, query, falling_walk_words, false, false, prefix_alts)
 }
 
 /// Legacy combined API — builds chains from both partitions mixed.

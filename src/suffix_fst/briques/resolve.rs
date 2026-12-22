@@ -1285,7 +1285,7 @@ fn intermediates_are_pure_sep(
 }
 
 /// Resolve alternative ordinals at one chain position, union results.
-pub(super) fn resolve_alternatives(
+fn resolve_alternatives(
     resolver: &dyn PostingResolver,
     ordinals: &[u64],
     filter_docs: Option<&dyn DocFilter>,

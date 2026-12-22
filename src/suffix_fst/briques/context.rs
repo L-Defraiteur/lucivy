@@ -60,17 +60,6 @@ pub struct BriquesContext<'a> {
 }
 
 impl<'a> BriquesContext<'a> {
-    /// The pruner of the chunk chains (see `fst_walk::ChainPruner`): on a segment with a posmap, the one the
-    /// strict chain resolution reads; `None` without one, where the chains are resolved from the postings.
-    pub fn chain_pruner(&self) -> Option<super::fst_walk::ChainPruner<'_>> {
-        self.posmap.as_ref().map(|posmap| super::fst_walk::ChainPruner {
-            resolver: self.resolver,
-            filter_docs: self.filter_docs,
-            posmap,
-            termtexts: self.termtexts.as_ref(),
-        })
-    }
-
     // ── Require methods (panic if missing) ───────────────────────
 
     /// The posmap reader; panics if `.posmap` was not loaded for this segment.
