@@ -16,9 +16,12 @@ use lucivy_core::sharded_handle::ShardedHandle;
 use std::collections::BTreeSet;
 use std::io::Write;
 
-/// This repository's Rust sources, and the French notes of one session for accented letters.
+/// This repository's Rust sources, and the French notes of one session for accented letters. `LUCIVY_PARITY_CORPUS`
+/// names another checkout to read them from: two versions of lucivy compared on the same texts.
 fn corpus() -> Vec<String> {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let base = std::env::var("LUCIVY_PARITY_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
     let mut files = Vec::new();
     let mut stack = vec![base.join("src"), base.join("docs/13-09-2026")];
     while let Some(dir) = stack.pop() {
@@ -221,5 +224,6 @@ fn measure_one_value_on_this_corpus() {
     let start = std::time::Instant::now();
     let found = ids(&handle, &value, distance, on("LUCIVY_ONE_STRICT"));
     println!("▸ {} octets : {} documents en {:.2} s", value.len(), found.len(), start.elapsed().as_secs_f64());
+    println!("IDS {}", serde_json::json!(found));
     println!("{}", ld_lucivy::suffix_fst::briques::profile::dump());
 }
