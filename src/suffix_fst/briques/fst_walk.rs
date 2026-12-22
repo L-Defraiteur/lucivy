@@ -945,18 +945,191 @@ fn max_chain_depth(query: &str) -> usize {
 /// without counting its candidates first (see `build_chains_from_splits`).
 pub const PREFIX_ASSUMED_MAX_BYTES: usize = 2;
 
-/// Build a chain from a list of initial splits using a given falling_walk function.
+/// One chain position's next-token alternatives at a remainder: the ordinals,
+/// grouped by how much of the remainder each group consumes, with where the
+/// rest starts. Groups with different consumed are different branches.
+type Group = (Alts, usize, usize);
+
+/// The position that swallows the whole remainder `rem`, if any token holds it
+/// (see `build_chains_from_splits`).
+fn swallowing_alts(reader: &SfxFileReaderV3, rem: &str, strict_sep_for_candidates: bool, prefix_alts: bool) -> Option<Alts> {
+    if prefix_alts {
+        // The count says whether any token starts with the
+        // remainder; the resolver tests which. A remainder of
+        // one or two bytes is assumed present: its count is a
+        // stream over every key under it (`d` on 6.5 M texts:
+        // 4 ms, the slowest cell of a query's plan), and a
+        // prefix nobody starts with only costs a few failed
+        // membership tests.
+        if rem.len() <= PREFIX_ASSUMED_MAX_BYTES
+            || fst_candidates_count_v3(reader, rem, true, strict_sep_for_candidates) > 0
+        {
+            Some(Alts::Prefix(std::sync::Arc::from(rem)))
+        } else {
+            None
+        }
+    } else {
+        let cands = fst_candidates_v3(reader, rem, true, strict_sep_for_candidates);
+        let mut unique_ords: Vec<u64> = cands.iter().map(|c| c.raw_ordinal).collect();
+        unique_ords.sort_unstable();
+        unique_ords.dedup();
+        if unique_ords.is_empty() { None } else { Some(Alts::ids(unique_ords)) }
+    }
+}
+
+/// The next-token groups at the remainder `rem` (see `build_chains_from_splits`).
+fn next_token_groups(
+    reader: &SfxFileReaderV3,
+    rem: &str,
+    walk_fn: fn(&SfxFileReaderV3, &str) -> Vec<SplitCandidateV3>,
+    filter_best_consumed: bool,
+) -> Vec<Group> {
+    let mut sub_splits = walk_fn(reader, rem);
+    // Past the head, the query continues at the START of the next
+    // token: the text is contiguous, and a token before the last
+    // consumes exactly its own content. A split entering the next
+    // token at sti > 0 skips that token's leading bytes — the chain
+    // `[mv_ @2, vapor__ @7, init]` matched `_`+`_`+`init` with
+    // `vapor _` silently in between, and reported the span from the
+    // first `_`. verify_literal kept the document honest (a real
+    // occurrence sat in the window); the span was wrong in 8% of
+    // `__init` highlights on the kernel.
+    sub_splits.retain(|s| s.parent.sti == 0);
+    let mut groups: Vec<Group> = Vec::new();
+    if filter_best_consumed {
+        // Chunk pipeline: one group per distinct consumed, each a
+        // branch of its own (sub_splits is sorted by consumed).
+        let mut i = 0;
+        while i < sub_splits.len() {
+            let consumed = sub_splits[i].query_consumed;
+            let rem_start = sub_splits[i].remainder_start;
+            let mut ords: Vec<u64> = Vec::new();
+            while i < sub_splits.len() && sub_splits[i].query_consumed == consumed {
+                ords.push(sub_splits[i].parent.raw_ordinal);
+                i += 1;
+            }
+            ords.sort_unstable();
+            ords.dedup();
+            groups.push((Alts::ids(ords), consumed, rem_start));
+        }
+    } else if let Some(best) = sub_splits.first() {
+        // Word pipeline: word-stripped entries have unique prefixes,
+        // different consumed values are rare. Collect all.
+        let mut ords: Vec<u64> = sub_splits.iter().map(|s| s.parent.raw_ordinal).collect();
+        ords.sort_unstable();
+        ords.dedup();
+        groups.push((Alts::ids(ords), best.query_consumed, best.remainder_start));
+    }
+    groups
+}
+
+/// Sorted, deduplicated `a ∩ b`.
+fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    small.iter().copied().filter(|d| large.binary_search(d).is_ok()).collect()
+}
+
+/// Sorted, deduplicated `a ∪ b`, into `a`.
+fn union_into(a: &mut Vec<u32>, b: &[u32]) {
+    if b.is_empty() {
+        return;
+    }
+    a.extend_from_slice(b);
+    a.sort_unstable();
+    a.dedup();
+}
+
+/// The documents of every chain `build_chains_from_splits` would build from
+/// `splits`, without building one (incident of 22 December 2026).
 ///
-/// `filter_best_consumed`: if true, only keep sub_split ordinals with the same
-/// consumed as the best. Required for chunk pipeline (0x00/0x01) where marker
-/// entries create multi-parent nodes at different positions → different consumed.
-/// Not needed for word pipeline (0x02) where word-stripped entries have unique prefixes.
-/// `prefix_alts`: a position that swallows the whole remainder is an
-/// `Alts::Prefix` (tested on the text at resolution) instead of the list of
-/// the tokens starting with it. Only for a resolver with posmap and
-/// termtexts (and word_pos_map on the word pipeline). Chosen on a shard
-/// dictionary, where that list is the shard's and the one cell of a query's
-/// FST plan that no fan-out makes cheap.
+/// The index without positions (`briques::stored`) only wants, of each chain,
+/// the documents that hold all its positions — the intersection of their
+/// document lists — and of all chains the union, which it then verifies on the
+/// stored text. Building the chains enumerated every way of cutting the query
+/// into tokens of the vocabulary: a number exponential in the query's length
+/// (4.5 million walk steps for 368 heads on a 40-letter query, a host past
+/// 24 GB at 48 letters). Intersection distributes over union, so the same set
+/// is computed offset by offset of the query: the documents that reach an
+/// offset are the union, over the steps that end there, of the documents that
+/// reached the step's start and hold the step's token. Each offset is visited
+/// once; the set is exactly the one the chains gave.
+///
+/// `docs_of` gives the documents of an explicit alternatives list; a prefix
+/// alternative constrains nothing, as in `chain_docs`.
+#[allow(clippy::too_many_arguments)]
+pub fn chain_docs_union(
+    reader: &SfxFileReaderV3,
+    splits: &[SplitCandidateV3],
+    query: &str,
+    word_pipeline: bool,
+    prefix_alts: bool,
+    anchor_start: bool,
+    docs_of: &mut dyn FnMut(&[u64]) -> Vec<u32>,
+) -> Vec<u32> {
+    let (walk_fn, strict_sep_for_candidates, filter_best_consumed): (fn(&SfxFileReaderV3, &str) -> Vec<SplitCandidateV3>, bool, bool) =
+        if word_pipeline { (falling_walk_words, false, false) } else { (falling_walk_chunks, true, true) };
+    let query_lower = query.to_lowercase();
+    let n = query_lower.len();
+    let mut out: Vec<u32> = Vec::new();
+    // The documents that reach each offset of the query, by some chain.
+    let mut at: Vec<Option<Vec<u32>>> = vec![None; n + 1];
+    fn narrow(set: &[u32], alts: &Alts, docs_of: &mut dyn FnMut(&[u64]) -> Vec<u32>) -> Vec<u32> {
+        match alts {
+            Alts::Ids(ids) => intersect_sorted(set, &docs_of(ids)),
+            Alts::Prefix(_) => set.to_vec(),
+        }
+    }
+    for split in splits {
+        if anchor_start && split.parent.sti != 0 {
+            continue;
+        }
+        let start = snap_to_char_boundary(&query_lower, split.remainder_start);
+        let head = docs_of(&[split.parent.raw_ordinal]);
+        if head.is_empty() {
+            continue;
+        }
+        if start >= n {
+            union_into(&mut out, &head);
+        } else {
+            union_into(at[start].get_or_insert_with(Vec::new), &head);
+        }
+    }
+    for off in 0..n {
+        let Some(set) = at[off].take() else { continue };
+        if set.is_empty() {
+            continue;
+        }
+        let rem = &query_lower[off..];
+        if let Some(hit) = swallowing_alts(reader, rem, strict_sep_for_candidates, prefix_alts) {
+            let reached = narrow(&set, &hit, docs_of);
+            union_into(&mut out, &reached);
+        }
+        for (ords, _consumed, rem_start) in next_token_groups(reader, rem, walk_fn, filter_best_consumed) {
+            let next = off + snap_to_char_boundary(rem, rem_start);
+            if next <= off {
+                continue;
+            }
+            let reached = narrow(&set, &ords, docs_of);
+            if reached.is_empty() {
+                continue;
+            }
+            if next >= n {
+                union_into(&mut out, &reached);
+            } else {
+                union_into(at[next].get_or_insert_with(Vec::new), &reached);
+            }
+        }
+    }
+    out
+}
+
+// **Never enumerate the cuts of a query as independent paths** (the rule of 24 May 2026, lost twice, the second
+// time by the depth of 7 November: a host past 24 GB on 22 December). This builder makes one chain per way of cutting
+// the query into tokens, a number exponential in its length; it is only for the resolvers that check each chain on
+// positions, where a chain dies at its first wrong position. A caller that wants documents takes
+// `chain_docs_union`, offset by offset. The history, the measures and the tries put aside: rag3db,
+// `docs/lucivy/22-12-2026-la-recherche-d-une-longue-chaine/`; from this repository,
+// `docs/22-12-2026-la-recherche-d-une-longue-chaine/README.md`.
 fn build_chains_from_splits(
     reader: &SfxFileReaderV3,
     splits: &[SplitCandidateV3],
@@ -989,7 +1162,6 @@ fn build_chains_from_splits(
     // consumed"), which is the longest token seen, not the one in the
     // document: `expression>` over `Expressi|on` (8) and `Expres|si` (6),
     // where the file is chunked 6+6, found nothing in 61 rag3db files.
-    type Group = (Alts, usize, usize);
     let mut walk_memo: FnvHashMap<usize, std::sync::Arc<Vec<Group>>> = FnvHashMap::default();
 
     super::profile::bump(|c| &c.n_bcfs_splits, splits.len() as u64);
@@ -1028,30 +1200,7 @@ fn build_chains_from_splits(
             super::profile::bump(|c| &c.n_bcfs_fst_reqs, 1);
             if let std::collections::hash_map::Entry::Vacant(slot) = fst_memo.entry(rem_off) {
                 super::profile::bump(|c| &c.n_bcfs_fst_calls, 1);
-                let alts = if prefix_alts {
-                    // The count says whether any token starts with the
-                    // remainder; the resolver tests which. A remainder of
-                    // one or two bytes is assumed present: its count is a
-                    // stream over every key under it (`d` on 6.5 M texts:
-                    // 4 ms, the slowest cell of a query's plan), and a
-                    // prefix nobody starts with only costs a few failed
-                    // membership tests.
-                    if rem.len() <= PREFIX_ASSUMED_MAX_BYTES
-                        || fst_candidates_count_v3(reader, rem, true, strict_sep_for_candidates) > 0
-                    {
-                        Some(Alts::Prefix(std::sync::Arc::from(rem)))
-                    } else {
-                        None
-                    }
-                } else {
-                    let cands = fst_candidates_v3(reader, rem, true, strict_sep_for_candidates);
-                    let mut unique_ords: Vec<u64> =
-                        cands.iter().map(|c| c.raw_ordinal).collect();
-                    unique_ords.sort_unstable();
-                    unique_ords.dedup();
-                    if unique_ords.is_empty() { None } else { Some(Alts::ids(unique_ords)) }
-                };
-                slot.insert(alts);
+                slot.insert(swallowing_alts(reader, rem, strict_sep_for_candidates, prefix_alts));
             }
             if let Some(hit) = &fst_memo[&rem_off] {
                 // This position swallows the whole remainder — one branch,
@@ -1074,42 +1223,7 @@ fn build_chains_from_splits(
             super::profile::bump(|c| &c.n_bcfs_walk_reqs, 1);
             if let std::collections::hash_map::Entry::Vacant(slot) = walk_memo.entry(rem_off) {
                 super::profile::bump(|c| &c.n_bcfs_walk_calls, 1);
-                let mut sub_splits = walk_fn(reader, rem);
-                // Past the head, the query continues at the START of the next
-                // token: the text is contiguous, and a token before the last
-                // consumes exactly its own content. A split entering the next
-                // token at sti > 0 skips that token's leading bytes — the chain
-                // `[mv_ @2, vapor__ @7, init]` matched `_`+`_`+`init` with
-                // `vapor _` silently in between, and reported the span from the
-                // first `_`. verify_literal kept the document honest (a real
-                // occurrence sat in the window); the span was wrong in 8% of
-                // `__init` highlights on the kernel.
-                sub_splits.retain(|s| s.parent.sti == 0);
-                let mut groups: Vec<Group> = Vec::new();
-                if filter_best_consumed {
-                    // Chunk pipeline: one group per distinct consumed, each a
-                    // branch of its own (sub_splits is sorted by consumed).
-                    let mut i = 0;
-                    while i < sub_splits.len() {
-                        let consumed = sub_splits[i].query_consumed;
-                        let rem_start = sub_splits[i].remainder_start;
-                        let mut ords: Vec<u64> = Vec::new();
-                        while i < sub_splits.len() && sub_splits[i].query_consumed == consumed {
-                            ords.push(sub_splits[i].parent.raw_ordinal);
-                            i += 1;
-                        }
-                        ords.sort_unstable();
-                        ords.dedup();
-                        groups.push((Alts::ids(ords), consumed, rem_start));
-                    }
-                } else if let Some(best) = sub_splits.first() {
-                    // Word pipeline: word-stripped entries have unique prefixes,
-                    // different consumed values are rare. Collect all.
-                    let mut ords: Vec<u64> = sub_splits.iter().map(|s| s.parent.raw_ordinal).collect();
-                    ords.sort_unstable();
-                    ords.dedup();
-                    groups.push((Alts::ids(ords), best.query_consumed, best.remainder_start));
-                }
+                let groups = next_token_groups(reader, rem, walk_fn, filter_best_consumed);
                 slot.insert(std::sync::Arc::new(groups));
             }
             let groups = std::sync::Arc::clone(&walk_memo[&rem_off]);
