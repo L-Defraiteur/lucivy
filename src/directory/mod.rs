@@ -6,6 +6,7 @@ mod mmap_directory;
 mod directory;
 mod directory_lock;
 pub mod footer;
+pub mod deferred_sync;
 mod managed_directory;
 mod ram_directory;
 mod watch_event_router;

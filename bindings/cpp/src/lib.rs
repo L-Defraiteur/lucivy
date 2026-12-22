@@ -244,6 +244,10 @@ mod ffi {
         // Commit the pending changes under the current generation (no new one).
         fn commit_keeping_generation(self: &LucivyIndex) -> Result<()>;
 
+        // Make the pending changes searchable without syncing them to the disk and without a new generation
+        // (lucivy 4.7.0); the next commit_tagged (or close) makes them durable.
+        fn commit_visible(self: &LucivyIndex) -> Result<()>;
+
         // Bring the index back to the kept generation g, bit for bit. Refused
         // with uncommitted changes: rollback() them first.
         fn revert_to(self: &LucivyIndex, g: u64) -> Result<()>;
@@ -849,6 +853,10 @@ impl LucivyIndex {
 
     fn commit_keeping_generation(&self) -> Result<(), String> {
         self.handle()?.commit_keeping_generation()
+    }
+
+    fn commit_visible(&self) -> Result<(), String> {
+        self.handle()?.commit_visible()
     }
 
     fn revert_to(&self, g: u64) -> Result<(), String> {

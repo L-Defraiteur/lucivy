@@ -75,6 +75,39 @@ pub trait ShardStorage: Send + Sync {
 
     /// Check if a root-level file exists.
     fn root_file_exists(&self, name: &str) -> bool;
+
+    /// The index root on a local disk, when the storage has one (lucivy 4.7.0): where syncs can be deferred
+    /// (`commit_visible`) and synced again at a durable point. `None`: every write of this storage is as durable as it
+    /// gets, and `commit_visible` is a plain commit.
+    fn local_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// **A shard whose `meta.json` is lost or unreadable comes back to the last generation the root names** (lucivy
+/// 4.7.0): a power cut may lose a `meta.json` written by a visible commit without a sync. The shard's highest kept
+/// generation at or below the root's current one, whose `meta.<g>.json` was synced at its tagged commit, becomes
+/// `meta.json` again. Returns the generation, or `None` when the shard keeps none.
+fn restore_meta_from_a_kept_generation(base: &Path, shard_dir: &Path) -> Result<Option<u64>, String> {
+    let read = |p: &Path| -> Option<serde_json::Value> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() };
+    let Some(own) = read(&shard_dir.join("generations.json")) else { return Ok(None) };
+    let root_current = read(&base.join("_generations.json")).and_then(|v| v["current"].as_u64()).unwrap_or(u64::MAX);
+    let mut kept: Vec<u64> = own["kept"].as_array().map(|a| a.iter().filter_map(|g| g.as_u64()).collect()).unwrap_or_default();
+    kept.sort_unstable();
+    let Some(g) = kept.into_iter().rev().find(|g| *g <= root_current && shard_dir.join(format!("meta.{g}.json")).exists()) else {
+        return Ok(None);
+    };
+    let meta = std::fs::read(shard_dir.join(format!("meta.{g}.json"))).map_err(|e| format!("cannot read meta.{g}.json: {e}"))?;
+    let tmp = shard_dir.join("meta.json.restored");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("cannot write meta.json: {e}"))?;
+        f.write_all(&meta).and_then(|_| f.sync_data()).map_err(|e| format!("cannot write meta.json: {e}"))?;
+    }
+    std::fs::rename(&tmp, shard_dir.join("meta.json")).map_err(|e| format!("cannot restore meta.json: {e}"))?;
+    #[cfg(not(windows))]
+    std::fs::File::open(shard_dir).and_then(|d| d.sync_data()).map_err(|e| format!("cannot sync {}: {e}", shard_dir.display()))?;
+    Ok(Some(g))
 }
 
 /// Filesystem-based shard storage (default).
@@ -109,9 +142,25 @@ impl ShardStorage for FsShardStorage {
 
     fn open_shard_handle(&self, shard_id: usize) -> Result<LucivyHandle, String> {
         let shard_dir = Path::new(&self.base_path).join(format!("shard_{shard_id}"));
-        let dir = NativeDirectory::open(shard_dir.to_str().unwrap())
-            .map_err(|e| format!("cannot open shard_{shard_id} dir: {e}"))?;
-        LucivyHandle::open(dir)
+        let open = || -> Result<LucivyHandle, String> {
+            let dir = NativeDirectory::open(shard_dir.to_str().unwrap())
+                .map_err(|e| format!("cannot open shard_{shard_id} dir: {e}"))?;
+            LucivyHandle::open(dir)
+        };
+        match open() {
+            Ok(h) => Ok(h),
+            Err(e) => match restore_meta_from_a_kept_generation(Path::new(&self.base_path), &shard_dir)? {
+                Some(g) => {
+                    eprintln!("[lucivy] shard_{shard_id}: {e}; meta.json restored from the kept generation {g}");
+                    open()
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    fn local_root(&self) -> Option<std::path::PathBuf> {
+        Some(std::path::PathBuf::from(&self.base_path))
     }
 
     fn write_root_file(&self, name: &str, data: &[u8]) -> Result<(), String> {
@@ -1892,6 +1941,15 @@ impl ShardedHandle {
 
     /// Open an existing sharded index with a custom storage backend.
     pub fn open_with_storage(storage: Box<dyn ShardStorage>) -> Result<Self, String> {
+        // **A process died with deferred writes not synced** (lucivy 4.7.0): the marker says so; everything under the
+        // root is synced before this writer builds anything on it, so that its next durable point names synced files.
+        if let Some(root) = storage.local_root() {
+            if root.join(ld_lucivy::directory::deferred_sync::UNSYNCED_MARKER).exists() {
+                let n = ld_lucivy::directory::deferred_sync::sync_everything_under(&root)
+                    .map_err(|e| format!("cannot sync the writes a dead process deferred: {e}"))?;
+                eprintln!("[lucivy] {}: a process died with writes not synced; {n} files synced at the opening", root.display());
+            }
+        }
         // Read shard config.
         let config_data = storage.read_root_file(SHARD_CONFIG_FILE)?;
         // Stored config: tolerate keys written by other versions of the struct.
@@ -3214,6 +3272,10 @@ impl ShardedHandle {
                 first_error = Some(e);
             }
         };
+        // What visible commits wrote without a sync is synced before the index is left (lucivy 4.7.0).
+        if let Err(e) = self.sync_deferred_writes() {
+            keep(e);
+        }
 
         // A served snapshot has nothing to commit and nowhere to persist:
         // its bytes are immutable. Committing into it wrote `meta.json` into

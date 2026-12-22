@@ -173,6 +173,8 @@ impl ShardedHandle {
     /// first tagged commit) always commits. The tagged generations from the last released one up stay on disk until
     /// `release_below`.
     pub fn commit_tagged(&self, g: u64) -> Result<(), String> {
+        // What visible commits wrote without a sync is synced first (lucivy 4.7.0): the generation tagged here names it.
+        self.sync_deferred_writes()?;
         let (mut kept, current, owns) = self.shard_generations()?;
         if g <= current && !kept.is_empty() {
             return Err(format!("commit_tagged({g}): the index is at generation {current}, a tagged commit goes above it"));
@@ -354,6 +356,29 @@ impl ShardedHandle {
             shard.next_payload.lock().map_err(|_| "payload lock poisoned")?.take();
         }
         committed
+    }
+
+    /// **A visible commit** (lucivy 4.7.0): what was added and deleted becomes searchable (segments written, dictionary
+    /// folded, readers reloaded), **without syncing anything to the disk** and without a new generation. It is
+    /// `commit_keeping_generation` with the syncs deferred: the next `commit_tagged` (or `close`) syncs what this one
+    /// wrote, then makes it durable. A process death loses nothing (the page cache survives it); a power cut may lose
+    /// what was not synced, and the index then opens at the last durable generation (a shard whose `meta.json` is lost
+    /// or torn comes back to its kept `meta.<g>.json`). On a storage without a local root, a plain
+    /// `commit_keeping_generation`.
+    pub fn commit_visible(&self) -> Result<(), String> {
+        let Some(root) = self.storage.local_root() else { return self.commit_keeping_generation() };
+        ld_lucivy::directory::deferred_sync::begin(&root);
+        let committed = self.commit_keeping_generation();
+        ld_lucivy::directory::deferred_sync::end(&root);
+        committed
+    }
+
+    /// Syncs what visible commits deferred (see [`commit_visible`](Self::commit_visible)); nothing when none did.
+    pub(crate) fn sync_deferred_writes(&self) -> Result<(), String> {
+        if let Some(root) = self.storage.local_root() {
+            ld_lucivy::directory::deferred_sync::sync_pending(&root).map_err(|e| format!("cannot sync the deferred writes: {e}"))?;
+        }
+        Ok(())
     }
 
     /// **Drops every change not yet committed** (lucivy 4.6): the documents added and deleted since the last commit,

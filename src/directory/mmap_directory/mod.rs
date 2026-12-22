@@ -311,12 +311,13 @@ impl Drop for ReleaseLockFile {
 }
 
 /// This Write wraps a File, but has the specificity of
-/// call `sync_all` on flush.
-struct SafeFileWriter(File);
+/// call `sync_all` on flush — unless its index defers syncs ([`crate::directory::deferred_sync`]): the file is then
+/// remembered, and synced at the next durable point.
+struct SafeFileWriter(File, PathBuf);
 
 impl SafeFileWriter {
-    fn new(file: File) -> SafeFileWriter {
-        SafeFileWriter(file)
+    fn new(file: File, path: PathBuf) -> SafeFileWriter {
+        SafeFileWriter(file, path)
     }
 }
 
@@ -333,7 +334,9 @@ impl Write for SafeFileWriter {
 impl TerminatingWrite for SafeFileWriter {
     fn terminate_ref(&mut self, _: AntiCallToken) -> io::Result<()> {
         self.0.flush()?;
-        self.0.sync_data()?;
+        if !crate::directory::deferred_sync::defer_file(&self.1)? {
+            self.0.sync_data()?;
+        }
         Ok(())
     }
 }
@@ -457,7 +460,7 @@ impl Directory for MmapDirectory {
         // The file will only be durably written after we terminate AND
         // sync_directory() is called.
 
-        let writer = SafeFileWriter::new(file);
+        let writer = SafeFileWriter::new(file, self.resolve_path(path));
         Ok(BufWriter::new(Box::new(writer)))
     }
 
@@ -484,7 +487,11 @@ impl Directory for MmapDirectory {
     fn atomic_write(&self, path: &Path, content: &[u8]) -> io::Result<()> {
         debug!("Atomic Write {path:?}");
         let full_path = self.resolve_path(path);
-        atomic_write(&full_path, content)?;
+        if crate::directory::deferred_sync::defer_file(&full_path)? {
+            atomic_write_unsynced(&full_path, content)?;
+        } else {
+            atomic_write(&full_path, content)?;
+        }
         Ok(())
     }
 
@@ -531,6 +538,9 @@ impl Directory for MmapDirectory {
 
     #[cfg(not(windows))]
     fn sync_directory(&self) -> Result<(), io::Error> {
+        if crate::directory::deferred_sync::defer_dir(&self.inner.root_path) {
+            return Ok(());
+        }
         let mut open_opts = OpenOptions::new();
 
         // Linux needs read to be set, otherwise returns EINVAL
