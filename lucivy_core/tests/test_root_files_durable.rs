@@ -49,3 +49,30 @@ fn a_root_file_is_replaced_whole_and_survives_a_cut_write() {
     assert!(cut.is_err(), "the cut write fails the tagged commit");
     assert_eq!(current(path), Ok(2), "the authority still says the last generation it named, whole");
 }
+
+/// **What the durable root files cost** (a measure, `--ignored`): the median of a one-document `commit_tagged` and of
+/// a one-document `commit_visible`, on the disk, printed. The root files add their syncs to each tagged commit only.
+#[test]
+#[ignore]
+fn measure_the_commits_with_durable_root_files() {
+    let scratch = common::scratch("lucivy_root_files_measure");
+    let index = ShardedHandle::create(scratch.path().to_str().unwrap(), &config()).unwrap();
+    index.commit_tagged(1).unwrap();
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let (mut tagged, mut visible) = (Vec::new(), Vec::new());
+    for i in 0..60u64 {
+        index.add_document_json(i, &serde_json::json!({ "content": format!("gull wave{i}") })).unwrap();
+        let t = std::time::Instant::now();
+        index.commit_tagged(i + 2).unwrap();
+        tagged.push(t.elapsed().as_secs_f64() * 1000.0);
+        index.release_below(i + 2).unwrap();
+        index.add_document_json(1000 + i, &serde_json::json!({ "content": format!("gull foam{i}") })).unwrap();
+        let t = std::time::Instant::now();
+        index.commit_visible().unwrap();
+        visible.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("MESURE commit_tagged d'un document : médiane {:.2} ms ; commit_visible : médiane {:.2} ms", median(tagged), median(visible));
+}
