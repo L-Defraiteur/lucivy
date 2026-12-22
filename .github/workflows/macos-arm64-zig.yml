@@ -1,0 +1,127 @@
+# **The arm64 macOS packages, built from Linux by zig** (22 December 2026). GitHub's arm64 macOS queue left the 4.7.0
+# release without a runner for hours; the Intel packages moved to `macos-15-intel`, the arm64 ones had nowhere to go.
+# This workflow builds them on Linux (`maturin --zig` for the wheel, `cargo zigbuild` for the addon): no Apple framework
+# is linked by either package (their arm64 dependency trees were checked, 165 and 166 crates), so no Apple SDK is needed.
+#
+# **A package built here is not published until it has passed on a real arm64 Mac**: the last job loads both and plays
+# the same smoke tests as build.yml. It needs one short arm64 runner, not a whole build. Run by hand only; nothing here
+# publishes, and build.yml and release.yml are unchanged.
+
+name: macos-arm64 from Linux (zig)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 5
+
+jobs:
+  wheel:
+    name: python macos-arm64 (zig)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zig
+        run: python -m pip install ziglang
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: aarch64-apple-darwin
+          args: --release --out dist --zig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64-zig
+          path: bindings/python/dist/*.whl
+          if-no-files-found: error
+
+  addon:
+    name: node darwin-arm64 (zig)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zig and cargo-zigbuild
+        run: |
+          python -m pip install ziglang
+          cargo install --locked cargo-zigbuild
+      - name: Build the addon
+        run: |
+          cd bindings/nodejs
+          cargo zigbuild --release --target aarch64-apple-darwin
+          lib=$(find ../../target -path "*/aarch64-apple-darwin/release/liblucivy_napi.dylib" 2>/dev/null | head -1 || true)
+          if [ -z "$lib" ]; then echo "addon not found:"; find ../../target -name "*lucivy_napi*" 2>/dev/null || true; exit 1; fi
+          cp "$lib" lucivy.darwin-arm64.node
+          ls -la lucivy.darwin-arm64.node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-darwin-arm64-zig
+          path: bindings/nodejs/lucivy.darwin-arm64.node
+          if-no-files-found: error
+
+  # The only arm64 macOS runner this workflow needs: a short test of what Linux built.
+  smoke:
+    name: smoke test on an arm64 Mac
+    needs: [wheel, addon]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-macos-arm64-zig
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: node-darwin-arm64-zig
+          path: bindings/nodejs
+      - name: Smoke test the wheel
+        run: |
+          uname -m
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links dist lucivy
+          python - <<'PY'
+          import lucivy, tempfile, os
+          d = tempfile.mkdtemp()
+          index = lucivy.Index.create(os.path.join(d, "idx"), fields=[{"name": "body", "type": "text", "stored": True}])
+          index.add(1, body="The pthread_mutex_lock function acquires a mutex")
+          index.add(2, body="Use std::lock_guard for RAII mutex management")
+          index.commit()
+          hits = index.search({"type": "contains", "field": "body", "value": "mutex"}, highlights=True)
+          assert len(hits) == 2, hits
+          fuzzy = index.search({"type": "contains", "field": "body", "value": "mutx", "distance": 1})
+          assert len(fuzzy) == 2, fuzzy
+          print("ok:", lucivy.__name__, len(hits), "hits")
+          PY
+      - name: Smoke test the addon
+        run: |
+          cd bindings/nodejs
+          node -e "
+            const { Index } = require('./index.js');
+            const fs = require('fs'), os = require('os'), path = require('path');
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucivy-'));
+            const idx = Index.create(dir, [{ name: 'body', type: 'text', stored: true }]);
+            idx.add(1, { body: 'The pthread_mutex_lock function acquires a mutex' });
+            idx.add(2, { body: 'Use std::lock_guard for RAII mutex management' });
+            idx.commit();
+            const hits = idx.search({ type: 'contains', field: 'body', value: 'mutex' }, { highlights: true });
+            if (hits.length !== 2) throw new Error('expected 2 hits, got ' + JSON.stringify(hits));
+            console.log('ok:', hits.length, 'hits on', process.platform, process.arch);
+          "
