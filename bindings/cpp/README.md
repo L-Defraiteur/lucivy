@@ -9,6 +9,8 @@ Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the
 - **`commit_visible()`**: what was added becomes searchable without syncing to the disk and without a new generation;
   the next `commit_tagged` makes it durable. The sync is ~86 % of a tagged commit.
 - **A shard whose `meta.json` is lost or torn** comes back to its last kept generation instead of failing the opening.
+- **Fix: the root files are written whole and durably**: a death or a power cut in the middle of a write no longer
+  leaves a torn `_generations.json` or `_shard_stats.bin`, and an index that no longer opens.
 
 ### What's new in 4.6.3
 

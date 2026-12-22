@@ -12,6 +12,13 @@ Lucivy 4.7.0 — 22 December 2026
   again, and the opening says so.
 - **A process that died with writes not synced leaves a marker** (`_unsynced`); the next writer syncs the whole index
   before building on it, so that its next durable point never names a file that was not synced.
+- **Fix: the root files of an index are written whole and durably.** `_shard_stats.bin` (rewritten at every commit,
+  on every index on a disk) and `_generations.json` (the authority of the tagged generations) were rewritten in place
+  without a sync: a death or a power cut in the middle of a write left a torn file, and the index did not open. Each is
+  now written to a temporary file, synced, renamed over the old one, and its directory synced (`write_durably`, in
+  lucistore). It costs the tagged commit its syncs (measured on one document: 299 → 316 ms); a visible commit pays none
+  (15.4 → 15.8 ms), its root writes being whole and synced at the next durable point. Witness
+  `a_root_file_is_replaced_whole_and_survives_a_cut_write`.
 - The C++ binding bridges `commit_visible`.
 - Witnesses: `a_visible_commit_is_searchable_without_a_new_generation`,
   `after_a_power_cut_the_last_durable_generation_opens_intact`.
