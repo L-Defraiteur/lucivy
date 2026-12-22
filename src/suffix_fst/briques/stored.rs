@@ -416,6 +416,24 @@ impl DocBits {
     }
 }
 
+/// `LUCIVY_CHAIN_PARITY=1`: every query of at most 24 bytes also enumerates its chains as before the incident of
+/// 22 December 2026 and checks that `chain_docs_union` gives the very same documents — the proof, over a whole test
+/// suite, that the offset-by-offset union loses or adds nothing. Longer queries are skipped: their enumeration is the
+/// explosion itself.
+fn chain_parity_check(q: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUCIVY_CHAIN_PARITY").is_ok_and(|v| v == "1")) && q.len() <= 24
+}
+
+/// Panics when the chains' documents (`chain_docs`, the enumeration) differ from `union`.
+fn assert_same_docs(q: &str, pipeline: &str, chains: &[TokenChainV3], union: &[u32], fetch: &dyn Fn(&[u64]) -> Vec<u32>) {
+    let mut lists: HashMap<*const Vec<u64>, Arc<Vec<u32>>> = HashMap::new();
+    let mut by_chains: Vec<u32> = chains.iter().flat_map(|c| chain_docs(c, &mut lists, fetch)).collect();
+    by_chains.sort_unstable();
+    by_chains.dedup();
+    assert_eq!(by_chains, union, "chain parity ({pipeline}) on {q:?}: the enumerated chains against the union");
+}
+
 /// The documents of a chain: its explicit positions' document lists, the
 /// shortest first, each narrowing the running set by a binary search — a
 /// chain's head is usually rare and its later positions common. `lists`
@@ -505,16 +523,20 @@ fn add_literal_candidates(
     let chunk_singles: Vec<_> = singles.iter().filter(|c| !c.is_word_stripped()).cloned().collect();
     splits.extend(fst_walk::splits_from_fst_candidates(&chunk_singles, query_len));
     fst_walk::sort_and_dedup_splits(&mut splits);
-    let mut chains = fst_walk::cross_chunk_chain_from_splits(reader, &splits, q, prefix_alts);
-    if anchor_start {
-        chains.retain(|c| c.first_sti == 0);
-    }
-    let mut lists: HashMap<*const Vec<u64>, Arc<Vec<u32>>> = HashMap::new();
-    let fetch_chunks = |ids: &[u64]| chunk_docs(resolver, ids);
-    for chain in &chains {
-        for d in chain_docs(chain, &mut lists, &fetch_chunks) {
-            bits.insert(d);
+    // The documents of every chunk chain, computed offset by offset of the query
+    // without enumerating the chains (`fst_walk::chain_docs_union`): their number
+    // is exponential in the query's length (incident of 22 December 2026).
+    let mut fetch_chunks = |ids: &[u64]| chunk_docs(resolver, ids);
+    let chunk_union = fst_walk::chain_docs_union(reader, &splits, q, false, prefix_alts, anchor_start, &mut fetch_chunks);
+    if chain_parity_check(q) {
+        let mut chains = fst_walk::cross_chunk_chain_from_splits(reader, &splits, q, prefix_alts);
+        if anchor_start {
+            chains.retain(|c| c.first_sti == 0);
         }
+        assert_same_docs(q, "chunk", &chains, &chunk_union, &|ids: &[u64]| chunk_docs(resolver, ids));
+    }
+    for d in chunk_union {
+        bits.insert(d);
     }
 
     // Word chains (relaxed): separators do not exist, words are spelled
@@ -528,16 +550,17 @@ fn add_literal_candidates(
                     .filter(|s| s.parent.sep_len != 0),
             );
             fst_walk::sort_and_dedup_splits(&mut wsplits);
-            let mut wchains = fst_walk::cross_word_chain_from_splits(reader, &wsplits, q, prefix_alts);
-            if anchor_start {
-                wchains.retain(|c| c.first_sti == 0);
-            }
-            let mut wlists: HashMap<*const Vec<u64>, Arc<Vec<u32>>> = HashMap::new();
-            let fetch_words = |ids: &[u64]| word_docs(w, ids);
-            for chain in &wchains {
-                for d in chain_docs(chain, &mut wlists, &fetch_words) {
-                    bits.insert(d);
+            let mut fetch_words = |ids: &[u64]| word_docs(w, ids);
+            let word_union = fst_walk::chain_docs_union(reader, &wsplits, q, true, prefix_alts, anchor_start, &mut fetch_words);
+            if chain_parity_check(q) {
+                let mut wchains = fst_walk::cross_word_chain_from_splits(reader, &wsplits, q, prefix_alts);
+                if anchor_start {
+                    wchains.retain(|c| c.first_sti == 0);
                 }
+                assert_same_docs(q, "word", &wchains, &word_union, &|ids: &[u64]| word_docs(w, ids));
+            }
+            for d in word_union {
+                bits.insert(d);
             }
         }
     }

@@ -43,7 +43,11 @@ fn measure_the_memory_of_a_fuzzy_contains_on_a_real_index() {
     let before = peak_mib();
     for round in 1..=2 {
         let start = std::time::Instant::now();
+        ld_lucivy::suffix_fst::briques::profile::reset();
         let hits = handle.search(&query, 3, None).expect("search");
+        if std::env::var("V3_PROFILE").is_ok() {
+            println!("{}", ld_lucivy::suffix_fst::briques::profile::dump());
+        }
         println!(
             "MESURE tour {round} : {} lettres, distance {distance}, {} résultats, {:.2} s, pic {} MiB (avant {before} MiB)",
             value.len(),

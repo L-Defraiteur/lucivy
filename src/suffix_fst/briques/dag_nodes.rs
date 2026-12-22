@@ -254,7 +254,7 @@ impl<'a> LocalNode<BriquesContext<'a>> for ChunkChainNode {
     }
 
     fn execute(&mut self, svc: &BriquesContext<'a>, ctx: &mut LocalNodeCtx) -> Result<(), String> {
-        let chains = fst_walk::cross_chunk_chain_v3(svc.reader, &self.query, false);
+        let chains = fst_walk::cross_chunk_chain_pruned(svc.reader, &self.query, false, svc.chain_pruner().as_ref());
         let chains: Vec<_> = if self.anchor_start {
             chains.into_iter().filter(|c| c.first_sti == 0).collect()
         } else {
