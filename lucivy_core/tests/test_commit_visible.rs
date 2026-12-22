@@ -42,8 +42,8 @@ fn a_visible_commit_is_searchable_without_a_new_generation() {
     index.commit_visible().unwrap();
     assert_eq!(found(&index, "visible"), (40..60).collect::<Vec<_>>(), "what a visible commit adds is found");
     assert_eq!(found(&index, "durable"), (0..40).collect::<Vec<_>>(), "what was durable is still found");
-    let generations = index.tagged_generations().unwrap();
-    assert_eq!(generations.current, 1, "a visible commit tags no new generation: {generations:?}");
+    let (kept, current) = index.tagged_generations().unwrap();
+    assert_eq!(current, 1, "a visible commit tags no new generation: kept {kept:?}, current {current}");
     // The next tagged commit makes it durable, and a reopening finds it.
     index.commit_tagged(2).unwrap();
     index.close().unwrap();
@@ -81,6 +81,6 @@ fn after_a_power_cut_the_last_durable_generation_opens_intact() {
         let index = ShardedHandle::open(&path).unwrap_or_else(|e| panic!("the index opens after a power cut (torn: {torn}): {e}"));
         assert_eq!(found(&index, "durable"), (0..40).collect::<Vec<_>>(), "the durable generation is intact (torn: {torn})");
         assert!(found(&index, "visible").is_empty(), "nothing beyond the durable generation is served (torn: {torn})");
-        assert_eq!(index.tagged_generations().unwrap().current, 1, "at the last durable generation (torn: {torn})");
+        assert_eq!(index.tagged_generations().unwrap().1, 1, "at the last durable generation (torn: {torn})");
     }
 }
