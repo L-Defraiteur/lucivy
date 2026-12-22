@@ -84,6 +84,14 @@ pub trait ShardStorage: Send + Sync {
     }
 }
 
+/// **Test hook** (`LUCIVY_TEST_CUT_ROOT_WRITE=<root file name>`, lucivy 4.7.0): the next write of that root file is cut
+/// in the middle, as by a death or a power cut while it was written (`tests/test_root_files_durable.rs`). Returns the
+/// error the write gives, or `None` when the hook is not set for this file.
+fn cut_root_write_in_the_middle(name: &str) -> Option<String> {
+    (std::env::var("LUCIVY_TEST_CUT_ROOT_WRITE").ok().as_deref() == Some(name))
+        .then(|| format!("test hook: the write of {name} cut in the middle"))
+}
+
 /// **A shard whose `meta.json` is lost or unreadable comes back to the last generation the root names** (lucivy
 /// 4.7.0): a power cut may lose a `meta.json` written by a visible commit without a sync. The shard's highest kept
 /// generation at or below the root's current one, whose `meta.<g>.json` was synced at its tagged commit, becomes
@@ -164,7 +172,13 @@ impl ShardStorage for FsShardStorage {
     }
 
     fn write_root_file(&self, name: &str, data: &[u8]) -> Result<(), String> {
-        std::fs::write(Path::new(&self.base_path).join(name), data)
+        let path = Path::new(&self.base_path).join(name);
+        if let Some(cut) = cut_root_write_in_the_middle(name) {
+            // The death in the middle of the write: what reaches the disk is what the write had written by then.
+            let _ = std::fs::write(&path, &data[..data.len() / 2]);
+            return Err(cut);
+        }
+        std::fs::write(&path, data)
             .map_err(|e| format!("cannot write {name}: {e}"))
     }
 
