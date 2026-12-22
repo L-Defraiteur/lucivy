@@ -1,3 +1,21 @@
+Lucivy 4.7.0 — 22 December 2026
+===============================
+
+- **New: `commit_visible()`.** A commit made searchable without syncing anything to the disk and without a new
+  generation: segments written, dictionary folded, readers reloaded, no `fsync`. The next `commit_tagged` (or `close`)
+  syncs what it wrote, then makes it durable. Measured on one document: a tagged commit costs 22.6 ms on a disk and
+  3.2 ms in memory, the sync being ~86 % of it. For a host engine that makes each transaction visible at once and
+  durable at its checkpoint (rag3db's full-text extension). A process death loses nothing; a power cut may lose what
+  was not synced, and the index opens at its last durable generation.
+- **A shard whose `meta.json` is lost or torn comes back to its kept generation.** It used to make the whole index fail
+  to open. The shard's highest kept `meta.<g>.json` at or below the generation the root names becomes `meta.json`
+  again, and the opening says so.
+- **A process that died with writes not synced leaves a marker** (`_unsynced`); the next writer syncs the whole index
+  before building on it, so that its next durable point never names a file that was not synced.
+- The C++ binding bridges `commit_visible`.
+- Witnesses: `a_visible_commit_is_searchable_without_a_new_generation`,
+  `after_a_power_cut_the_last_durable_generation_opens_intact`.
+
 Lucivy 4.6.3 — 15 December 2026
 ===============================
 

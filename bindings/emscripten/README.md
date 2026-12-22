@@ -1,8 +1,14 @@
-# lucivy-wasm 4.6.3
+# lucivy-wasm 4.7.0
 
 **One index answers every question, and every answer is checked.** The default index answers exact substrings, matches across separators, typos across token boundaries, regular expressions and two-character needles — with BM25 and the exact bytes of every match — and nothing to configure per question; the ground-truth harness compares every answer to a scan of the files. In the browser — the same engine as the native bindings, built with emscripten: **threads** (pthreads over SharedArrayBuffer), OPFS persistence, snapshot import. Runs in a Web Worker. MIT.
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — it clones lucivy's own source from GitHub and indexes it in your browser.
+
+### What's new in 4.7.0
+
+- **`commit_visible()`**: what was added becomes searchable without syncing to the disk and without a new generation;
+  the next `commit_tagged` makes it durable. The sync is ~86 % of a tagged commit.
+- **A shard whose `meta.json` is lost or torn** comes back to its last kept generation instead of failing the opening.
 
 ### What's new in 4.6.3
 

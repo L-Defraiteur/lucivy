@@ -4,6 +4,12 @@
 
 Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
 
+### What's new in 4.7.0
+
+- **`commit_visible()`**: what was added becomes searchable without syncing to the disk and without a new generation;
+  the next `commit_tagged` makes it durable. The sync is ~86 % of a tagged commit.
+- **A shard whose `meta.json` is lost or torn** comes back to its last kept generation instead of failing the opening.
+
 ### What's new in 4.6.3
 
 - **Fix: `close()` after a tagged commit cut before the root** leaves the shard ahead as it is, as a death would, and
