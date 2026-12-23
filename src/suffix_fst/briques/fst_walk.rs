@@ -1064,7 +1064,7 @@ fn next_token_groups(
         for s in &sub_splits {
             by_length.entry((s.query_consumed, s.remainder_start)).or_default().push(s.parent.raw_ordinal);
         }
-        return by_length
+        let mut groups: Vec<Group> = by_length
             .into_iter()
             .rev()
             .map(|((consumed, rem_start), mut ords)| {
@@ -1073,6 +1073,18 @@ fn next_token_groups(
                 (Alts::ids(ords), consumed, rem_start)
             })
             .collect();
+        // The word pipeline's former group too, every next word at the first one's length: the candidates are
+        // documents checked on the stored text afterwards, so the union keeps every document the former grouping
+        // proposed (the chain parity checks it), and adds the ones each length's branch reaches.
+        if !filter_best_consumed && groups.len() > 1 {
+            if let Some(best) = sub_splits.first() {
+                let mut ords: Vec<u64> = sub_splits.iter().map(|s| s.parent.raw_ordinal).collect();
+                ords.sort_unstable();
+                ords.dedup();
+                groups.push((Alts::ids(ords), best.query_consumed, best.remainder_start));
+            }
+        }
+        return groups;
     }
     let mut groups: Vec<Group> = Vec::new();
     if filter_best_consumed {
