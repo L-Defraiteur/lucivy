@@ -18,7 +18,7 @@ case "${1:-}" in
     name=$2 version=$3
     latest=${RELEASE_CHANNEL_LATEST-$(npm view "$name" dist-tags.latest 2>/dev/null || true)}
     if [ -n "$latest" ] && [ "$(highest "$latest" "$version")" != "$version" ]; then
-      echo "v$(echo "$version" | cut -d. -f1-2)"
+      echo "maintenance-$(echo "$version" | cut -d. -f1-2)"
     else
       echo latest
     fi
