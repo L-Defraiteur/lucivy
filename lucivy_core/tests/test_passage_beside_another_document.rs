@@ -37,7 +37,7 @@ fn found(own: &str, other: Option<&str>, passage: &str, positions: bool, strict:
 /// (the passage's document, the other document, the passage): invented, each a shorter word that a longer one of the
 /// other document also starts.
 const PAIRS: [(&str, &str, &str); 3] = [
-    ("fn pick_one() {\n    // keep as the window grows\n}\n", "AST,", "k as the win"),
+    ("fn pick_one() {\n    // keep as the window grows\n}\n", "AST,", "p as the win"),
     ("let budget = limit(), 1_000, None);\n", "10]", "t(), 1_000, Non"),
     ("    let reply = ask(&texte_socket, \"Hello\")?;\n", "textes\"", "k(&texte_socket, \"Hel"),
 ];
