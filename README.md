@@ -35,6 +35,11 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.6.6
+
+- **Each published crate takes its siblings at their exact version**: a `lucivy-core` from crates.io no longer
+  builds on the newest engine of the 4.x line.
+
 ### What's new in 4.6.5
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB

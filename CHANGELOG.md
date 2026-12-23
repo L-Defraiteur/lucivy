@@ -1,3 +1,14 @@
+Lucivy 4.6.6 — 24 December 2026
+===============================
+
+- **Fix: each published crate takes its sibling crates at their exact version.** `lucivy-core`, `ld-lucivy`,
+  `luciole`, `lucistore` and `sparse-vector` took each other by a range (`ld-lucivy = "4.6.5"` reads as `^4.6.5`), so
+  cargo gave every published `lucivy-core` the newest engine of the 4.x line: asking for `lucivy-core = "=4.6.3"`
+  brought `ld-lucivy 4.7.1`, a mix nobody had tested. On 4.6.5 the mix no longer built, and crates.io refused
+  `lucivy-core 4.6.5`: the 4.6.5 crates on crates.io are incomplete (`ld-lucivy`, `luciole` and `lucistore` are there,
+  `lucivy-core` and `sparse-vector` are not), while npm and PyPI have 4.6.5 whole. 4.6.6 is the code of 4.6.5 with
+  every sibling taken at `=` its version; the CI now checks the pins and packages the crates as crates.io sees them.
+
 Lucivy 4.6.5 — 23 December 2026
 ===============================
 

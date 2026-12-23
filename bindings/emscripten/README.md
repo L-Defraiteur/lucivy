@@ -4,6 +4,11 @@
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — it clones lucivy's own source from GitHub and indexes it in your browser.
 
+### What's new in 4.6.6
+
+- **Each published crate takes its siblings at their exact version**: a `lucivy-core` from crates.io no longer
+  builds on the newest engine of the 4.x line.
+
 ### What's new in 4.6.5
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
