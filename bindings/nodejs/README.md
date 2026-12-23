@@ -4,6 +4,12 @@
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — runs entirely in your browser via WASM.
 
+### What's new in 4.7.2
+
+- **An older lucivy opens an index a newer one created**, when it reads its form: since 4.6.0 a new tagged index
+  was refused by every older version, even one patch back. A durable index of the 4.7 line now opens with 4.6.3 and
+  later; indexes already marked stay refused by older versions until 4.7.2 commits on them once.
+
 ### What's new in 4.7.1
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB

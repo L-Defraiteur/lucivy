@@ -1,3 +1,23 @@
+Lucivy 4.7.2 — 23 December 2026
+===============================
+
+- **Fix: an older lucivy can open an index a newer one created, when it reads its form.** Since 4.6.0, a new index
+  with tagged generations (`commit_tagged`) recorded, as the oldest lucivy allowed to open it (`min_lucivy`), the
+  version that created it. Going back one version therefore refused the index: an index created by 4.7.1 could not be
+  opened by 4.7.0, although it reads every one of its files. Who is touched:
+  anyone who goes back to an older version on an index a newer one created. What happens: opening it fails with "this
+  index needs lucivy X or newer"; lucivy deletes and changes nothing, and the index stays whole for the newer version.
+  What 4.7.2 changes: a durable index is marked for 4.6.3, the oldest version that reads, completes, reverts and
+  reopens what the 4.7 line writes; between a `commit_visible` and the next durable point, the index is marked for
+  4.7.0, the first version that syncs the files not synced yet before building on them. A commit by 4.7.2 lowers a
+  mark that 4.6.0 to 4.7.1 set too high. An index already marked stays refused by the versions older than its mark
+  until 4.7.2 commits on it once. An application that opens an index and, on failure, creates a new one in its place
+  must tell a refusal from an absent index: the refusal is an error, never a sign that there is no index.
+- Release: an npm tag that reads as a version range (`v4.6`) is refused by npm, so a version below the published
+  `latest` now goes under `maintenance-<major>.<minor>`; a registry that does not answer, or answers nothing, stops
+  the publication rather than giving `latest`; the releases page marks Latest only the highest version. One script
+  (`.github/scripts/release-channel.sh`), checked by the CI through `npm publish --dry-run`.
+
 Lucivy 4.7.1 — 23 December 2026
 ===============================
 
@@ -11,8 +31,9 @@ Lucivy 4.7.1 — 23 December 2026
   `contains` anchored on its second token built its chunk chains for every way of cutting a run of spaces: 9.9 million
   walk steps at 28 spaces, past 10 GB at 32. A chain now dies at its first position that no text carries, the check
   its resolution made anyway. Witness `a_strict_passage_through_an_indentation_does_not_enumerate_its_cuts`.
-- The same two fixes as 4.6.4. Nothing written on disk changes: an index written by 4.7.1 opens with 4.7.0.
-- Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
+- The same two fixes as 4.6.4. Nothing written on disk changes (but see 4.7.2: a new index written by 4.7.1 was
+  refused by 4.7.0).
+- Release: a version below the published `latest` never takes the npm tag `latest` (its tag: see 4.7.2).
 - Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
 - **Fix: a search ignoring separators no longer misses a document beside a longer word.** On an index without
   positions (`positions: false`, since 4.1.0), a `contains` with separators ignored could miss a document holding the

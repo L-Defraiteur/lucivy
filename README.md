@@ -35,6 +35,12 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.7.2
+
+- **An older lucivy opens an index a newer one created**, when it reads its form: since 4.6.0 a new tagged index
+  was refused by every older version, even one patch back. A durable index of the 4.7 line now opens with 4.6.3 and
+  later; indexes already marked stay refused by older versions until 4.7.2 commits on them once.
+
 ### What's new in 4.7.1
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
