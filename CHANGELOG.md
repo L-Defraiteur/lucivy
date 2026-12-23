@@ -1,3 +1,20 @@
+Lucivy 4.7.1 — 23 December 2026
+===============================
+
+- **Fix: a long value no longer explodes the memory of a search.** On an index without positions, a `contains` of a
+  long value built a chain for every way of cutting it into tokens of the vocabulary, a number exponential in its
+  length: 2 GB at 40 letters, past 24 GB at 48 (a host was killed on one search). The index wants only the chains'
+  documents, which it then checks on the stored text; their union is now taken offset by offset of the query, without
+  building one chain, and is exactly the same set. On a copy of that index, 48 letters take 0.01 s. Witness
+  `a_long_literal_does_not_enumerate_its_cuts_without_positions`.
+- **Fix: a strict passage through an indentation no longer explodes either.** On an index with positions, a strict
+  `contains` anchored on its second token built its chunk chains for every way of cutting a run of spaces: 9.9 million
+  walk steps at 28 spaces, past 10 GB at 32. A chain now dies at its first position that no text carries, the check
+  its resolution made anyway. Witness `a_strict_passage_through_an_indentation_does_not_enumerate_its_cuts`.
+- The same two fixes as 4.6.4. Nothing written on disk changes: an index written by 4.7.1 opens with 4.7.0.
+- Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
+- Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
+
 Lucivy 4.7.0 — 22 December 2026
 ===============================
 

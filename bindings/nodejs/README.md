@@ -4,6 +4,11 @@
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — runs entirely in your browser via WASM.
 
+### What's new in 4.7.1
+
+- **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
+  before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.
+
 ### What's new in 4.7.0
 
 - **`commit_visible()`**: what was added becomes searchable without syncing to the disk and without a new generation;

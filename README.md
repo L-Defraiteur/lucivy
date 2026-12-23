@@ -35,6 +35,11 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.7.1
+
+- **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
+  before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.
+
 ### What's new in 4.7.0
 
 - **`commit_visible()`**: what was added becomes searchable without syncing to the disk and without a new generation;
