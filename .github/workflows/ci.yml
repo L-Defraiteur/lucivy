@@ -178,6 +178,28 @@ jobs:
           tags=$'v4.6.3\nv4.7.0\nv4.7.1'
           [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
           [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
+      - name: A registry that does not answer stops the publication, only an unknown package is never published
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/.github/scripts/release-channel.sh"
+          # A stand-in for npm: `npm view` answers as the registry would, by FAKE_NPM.
+          fake=$(mktemp -d)
+          cat > "$fake/npm" <<'NPM'
+          #!/bin/bash
+          case "$FAKE_NPM" in
+            published) echo 4.7.1 ;;
+            unknown) echo "npm error code E404" >&2; echo "npm error 404 Not Found" >&2; exit 1 ;;
+            down) echo "npm error code ETIMEDOUT" >&2; echo "npm error network request failed" >&2; exit 1 ;;
+          esac
+          NPM
+          chmod +x "$fake/npm"
+          tag() { env -u RELEASE_CHANNEL_LATEST PATH="$fake:$PATH" FAKE_NPM=$1 bash "$S" npm-tag lucivy 4.6.99; }
+          [ "$(tag published)" = maintenance-4.6 ]
+          [ "$(tag unknown)" = latest ]
+          if out=$(tag down); then
+            echo "::error::a registry that does not answer gave the tag '$out' instead of stopping"
+            exit 1
+          fi
 
   thread-spawn-audit:
     runs-on: ubuntu-latest
