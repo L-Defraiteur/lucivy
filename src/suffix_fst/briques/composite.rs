@@ -123,12 +123,17 @@ pub fn find_literal_v3(
     let prefix_alts = ctx.reader.memo().is_some() && ctx.posmap.is_some() && ctx.termtexts.is_some();
     if !skip_chunk_chains {
         let _t = profile::Timer::start();
+        let pruner = ctx.chain_pruner();
         let mut chains = if half > 0 {
             let mut splits = fst_walk::falling_walk_chunks(ctx.reader, query);
             splits.retain(|s| s.query_consumed > half);
-            fst_walk::cross_chunk_chain_from_splits(ctx.reader, &splits, query, prefix_alts)
+            fst_walk::cross_chunk_chains_pruned(fst_walk::PrunedChunkChains {
+                reader: ctx.reader, splits: Some(&splits), query, prefix_alts, pruner: pruner.as_ref(),
+            })
         } else {
-            fst_walk::cross_chunk_chain_v3(ctx.reader, query, prefix_alts)
+            fst_walk::cross_chunk_chains_pruned(fst_walk::PrunedChunkChains {
+                reader: ctx.reader, splits: None, query, prefix_alts, pruner: pruner.as_ref(),
+            })
         };
         _t.stop(|c| &c.ns_chunk_walk);
 
@@ -339,7 +344,10 @@ fn second_token_anchored_v3(
         let n_splits_all = splits.len();
         splits.retain(|s| s.parent.sti == 0);
         let prefix_alts = ctx.reader.memo().is_some();
-        chains.extend(fst_walk::cross_chunk_chain_from_splits(ctx.reader, &splits, rest, prefix_alts));
+        let pruner = ctx.chain_pruner();
+        chains.extend(fst_walk::cross_chunk_chains_pruned(fst_walk::PrunedChunkChains {
+            reader: ctx.reader, splits: Some(&splits), query: rest, prefix_alts, pruner: pruner.as_ref(),
+        }));
         if ctx.debug {
             eprintln!("[anch] h={h} head={head:?} rest={rest:?} cands={} single={} splits={}/{} chains={}",
                 cands.len(), n_single, splits.len(), n_splits_all, chains.len());
