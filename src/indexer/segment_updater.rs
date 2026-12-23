@@ -43,7 +43,7 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
     // 4.6 writer touched is no longer opened by an older lucivy.
     // The mark is the floor of the written form, never the version that writes (23 December 2026): see `tagged_mark`.
     let marked;
-    let mark = crate::index::tagged_mark(metas.index_settings.min_lucivy.as_deref());
+    let mark = crate::index::tagged_mark(metas.index_settings.min_lucivy.as_deref(), directory.defers_syncs());
     let metas = match mark {
         Some(mark) if directory.exists(std::path::Path::new(crate::index::TAGGED_GENERATIONS_FILE)).unwrap_or(false) => {
             let mut m = metas.clone();

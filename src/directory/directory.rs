@@ -200,7 +200,9 @@ pub trait Directory: DirectoryClone + fmt::Debug + Send + Sync + 'static {
     fn sync_directory(&self) -> io::Result<()>;
 
     /// Whether this directory defers its syncs now (`deferred_sync`, between a `commit_visible`'s begin and end): what
-    /// it writes then is not durable. Only a directory on a disk defers; a wrapper answers for the one it wraps.
+    /// it writes then is not durable. Only a directory on a disk defers; a wrapper answers for the one it wraps, and a
+    /// new wrapper must pass the answer on: left at `false`, a meta written while syncs are deferred would be marked
+    /// durable, and an older lucivy that does not sync first would open it.
     fn defers_syncs(&self) -> bool {
         false
     }
