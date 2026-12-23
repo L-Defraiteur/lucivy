@@ -14,6 +14,13 @@ Lucivy 4.7.1 — 23 December 2026
 - The same two fixes as 4.6.4. Nothing written on disk changes: an index written by 4.7.1 opens with 4.7.0.
 - Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
 - Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
+- **Known limitation, not fixed in this version** (as in 4.6.3 and 4.7.0): on an index **without positions**, a relaxed
+  `contains` (separators ignored) at distance 0 may miss the documents where the same characters are written with
+  other separators — other spaces, other line breaks, other punctuation. The document the passage was copied from is
+  found; another one where it is spelled with a different indentation may not be (8 of 130 relaxed passages of 8 to
+  300 bytes in our comparison, each missing one or two documents). An index **with positions** finds them all. Ticket
+  `docs/lucivy/tickets/2026-12-23-sans-positions-un-passage-relache-manque-les-documents-aux-autres-separateurs.md`
+  in the rag3db repository; the fix goes into the next version.
 
 Lucivy 4.7.0 — 22 December 2026
 ===============================
