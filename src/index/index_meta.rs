@@ -513,24 +513,31 @@ pub fn kept_tagged_generations(directory: &dyn crate::Directory) -> Vec<u64> {
 /// writes no meta of that generation. A tagged `meta.json` says at least this version in `min_lucivy`.
 pub const TAGGED_FLOORS_SINCE: &str = "4.6.0";
 
-/// **The oldest lucivy that reads every file this version writes** (23 December 2026): the mark of a tagged index, never
-/// the version that wrote it — an index created by 4.7.1 said 4.7.1, and 4.7.0, which reads all of it, refused it.
-/// Raised by any change of the written form (a file, a field of a meta, an encoding), and never below
-/// `TAGGED_FLOORS_SINCE`.
-pub const WRITTEN_FORM_SINCE: &str = "4.7.0";
+/// **The oldest lucivy that reads every file this version writes** (23 December 2026): the mark of a durable tagged
+/// index, never the version that wrote it — an index created by 4.7.1 said 4.7.1, and 4.7.0 refused it; 4.6.3 reads,
+/// completes, reverts and reopens an index the 4.7 line completed. Raised by any change of the written form (a file,
+/// a field of a meta, an encoding), and never below `TAGGED_FLOORS_SINCE`.
+pub const WRITTEN_FORM_SINCE: &str = "4.6.3";
 
-/// **The `min_lucivy` a tagged meta is written with**, from the one it says; `None` keeps it. The floor of the written
-/// form when it says none, an older one, or one that a version no newer than this one set too high (4.6.0 to 4.6.4
-/// marked a new tagged index with their own version, 4.7.0 and 4.7.1 too); a newer version's mark is kept, its index is refused anyway.
+/// **The oldest lucivy that may open an index between a `commit_visible` and its next durable point**: 4.7.0, the
+/// first that knows the files not synced yet (`_unsynced`) and syncs them before building on them. A meta written in
+/// that interval says it; the next durable point lowers it to `WRITTEN_FORM_SINCE`.
+pub const DEFERRED_FORM_SINCE: &str = "4.7.0";
+
+/// **The `min_lucivy` a tagged meta is written with**, from the one it says; `None` keeps it. The floor of the form
+/// being written — `DEFERRED_FORM_SINCE` while syncs are deferred, `WRITTEN_FORM_SINCE` otherwise — when it says none,
+/// an older one, or one that a version no newer than this one set (4.6.0 to 4.7.1 marked a new tagged index with their
+/// own version); a newer version's mark is kept, its index is refused anyway.
 pub fn tagged_mark(current: Option<&str>) -> Option<String> {
     let parse = |v: &str| -> Vec<u64> {
         v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
     };
-    let floor = parse(WRITTEN_FORM_SINCE);
+    let floor =
+        if crate::directory::deferred_sync::any_deferring() { DEFERRED_FORM_SINCE } else { WRITTEN_FORM_SINCE };
     match current.map(parse) {
-        Some(v) if v == floor => None,
+        Some(v) if v == parse(floor) => None,
         Some(v) if v > parse(env!("CARGO_PKG_VERSION")) => None,
-        _ => Some(WRITTEN_FORM_SINCE.to_string()),
+        _ => Some(floor.to_string()),
     }
 }
 
