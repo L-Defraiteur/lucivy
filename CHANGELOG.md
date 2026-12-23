@@ -1,9 +1,10 @@
 Lucivy 4.6.5 — 23 December 2026
 ===============================
 
-- **4.6.4 was tagged but never published**: its release was stopped before any registry, because its npm tag, `v4.6`,
-  reads as a version range and npm refuses it. 4.6.5 is the same code, published under the npm tag
-  `maintenance-4.6`; `latest` stays on the 4.7 line. The release's tag, its npm tag and the releases page's Latest
+- **4.6.4 was tagged but never published**: its release stopped at the build, for want of an arm64 Mac, before any
+  registry. Rereading it then showed that its npm tag, `v4.6`, would have been refused: npm reads it as a version
+  range. 4.6.5 is the same code, published under the npm tag `maintenance-4.6`; `latest` stays on the 4.7 line, and
+  a registry that does not answer now stops the publication rather than giving `latest`. The release's tag, its npm tag and the releases page's Latest
   now come from one script (`.github/scripts/release-channel.sh`), which the CI checks through `npm publish --dry-run`
   for a version below the last one and above.
 
