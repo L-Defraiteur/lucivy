@@ -111,3 +111,22 @@ fn between_a_visible_commit_and_the_next_durable_point_only_a_lucivy_that_syncs_
     index.commit_tagged(2).unwrap();
     assert_eq!(marks(dir.path()), vec![OLDEST_READER; 4], "[check: durable-is-the-form] after the durable point");
 }
+
+#[test]
+fn an_index_that_defers_its_syncs_changes_nothing_to_the_mark_of_another() {
+    let deferring = common::scratch("older-opens-deferring");
+    let durable = common::scratch("older-opens-durable-beside");
+    std::fs::create_dir_all(deferring.path()).unwrap();
+    let index = ShardedHandle::create(durable.path().to_str().unwrap(), &config()).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "fn kelpo marrow" })).unwrap();
+    // Another index of the process is between a visible commit's begin and end, as in a test run beside this one.
+    ld_lucivy::directory::deferred_sync::begin(deferring.path());
+    let committed = index.commit_tagged(1);
+    ld_lucivy::directory::deferred_sync::end(deferring.path());
+    committed.unwrap();
+    assert_eq!(
+        marks(durable.path()),
+        vec![OLDEST_READER; 4],
+        "[check: deferral-is-per-index] a durable index beside one that defers its syncs"
+    );
+}
