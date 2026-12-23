@@ -143,6 +143,42 @@ jobs:
           grep -qE "test result: ok" /tmp/gt.txt
           ! grep -qE "MISMATCH|FAIL" /tmp/gt.txt
 
+  # **Where a version goes when it is published** (23 December 2026): the npm tag and the releases page's Latest of
+  # a version below the last one had never run before a release; the 4.6.4 tag was refused by npm (`v4.6` reads as a
+  # SemVer range). The computed tag goes through `npm publish --dry-run`, for a version below the published `latest`
+  # and one above, and the Latest choice is checked on both.
+  release-channel:
+    name: release channel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: npm that knows trusted publishing
+        run: npm install -g npm@latest && npm --version
+      - name: The npm tag of a version below the last one, and above, goes through npm publish
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/.github/scripts/release-channel.sh"
+          for pair in "4.7.1 4.6.99 below" "4.7.1 4.99.0 above"; do
+            read -r latest version side <<< "$pair"
+            tag=$(RELEASE_CHANNEL_LATEST=$latest bash "$S" npm-tag lucivy "$version")
+            echo "latest $latest, version $version ($side): tag $tag"
+            # Below the last one never takes latest, above always does; npm itself judges the tag's name.
+            if [ "$side" = below ]; then [ "$tag" != latest ]; else [ "$tag" = latest ]; fi
+            dir=$(mktemp -d)
+            printf '{"name":"lucivy-release-channel-check","version":"%s"}' "$version" > "$dir/package.json"
+            (cd "$dir" && npm publish --dry-run --tag "$tag")
+          done
+      - name: Only the highest tag is the Latest of the releases page
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/.github/scripts/release-channel.sh"
+          tags=$'v4.6.3\nv4.7.0\nv4.7.1'
+          [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
+          [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
+
   thread-spawn-audit:
     runs-on: ubuntu-latest
     name: thread-spawn-audit
