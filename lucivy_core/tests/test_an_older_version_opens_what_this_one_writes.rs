@@ -11,9 +11,13 @@ mod common;
 use lucivy_core::query::SchemaConfig;
 use lucivy_core::sharded_handle::ShardedHandle;
 
-/// The oldest published lucivy that reads every file this line writes: 4.7.0, whose written form 4.7.1 keeps (4.7.1
-/// changed the search only).
-const OLDEST_READER: &str = "4.7.0";
+/// The oldest published lucivy that reads every file this line writes once it is durable: 4.6.3 reads, completes, reverts
+/// and reopens an index that 4.7.0 and 4.7.1 completed (seen on 23 December 2026).
+const OLDEST_READER: &str = "4.6.3";
+
+/// The oldest that may open an index between a `commit_visible` and the next durable point: 4.7.0, the first that knows
+/// the files not synced yet (`_unsynced`) and syncs them before building on them.
+const DEFERRED_READER: &str = "4.7.0";
 
 fn config() -> SchemaConfig {
     serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 4 })).unwrap()
@@ -89,4 +93,21 @@ fn a_mark_from_a_newer_version_is_still_refused_by_name() {
     let err = ShardedHandle::open(dir.path().to_str().unwrap()).err().expect("a newer index is refused");
     assert!(err.contains("needs lucivy 99.0.0"), "[check: newer-refused-by-name] {err}");
     assert_eq!(marks(dir.path()), vec!["99.0.0"; 4], "a refused index is left as it was");
+}
+
+#[test]
+fn between_a_visible_commit_and_the_next_durable_point_only_a_lucivy_that_syncs_first_may_open() {
+    let dir = common::scratch("older-opens-visible");
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config()).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "fn kelpo marrow" })).unwrap();
+    index.commit_tagged(1).unwrap();
+    index.add_document_json(2, &serde_json::json!({ "content": "fn tirsel marrow" })).unwrap();
+    index.commit_visible().unwrap();
+    assert!(
+        marks(dir.path()).iter().any(|m| m == DEFERRED_READER),
+        "[check: visible-is-4.7] a shard written by commit_visible says {:?}",
+        marks(dir.path())
+    );
+    index.commit_tagged(2).unwrap();
+    assert_eq!(marks(dir.path()), vec![OLDEST_READER; 4], "[check: durable-is-the-form] after the durable point");
 }
