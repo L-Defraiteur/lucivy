@@ -129,3 +129,42 @@ fn a_long_literal_does_not_enumerate_its_cuts_without_positions() {
 fn a_long_literal_does_not_enumerate_its_cuts_with_positions() {
     the_cuts_are_not_enumerated(true, 20_000);
 }
+
+/// **A strict passage through an indentation** (found by the passage comparison, 23 December 2026): on the index with
+/// positions, the occurrences anchored on their second token (`second_token_anchored_v3`) built their chunk chains
+/// for every way of cutting the run of spaces into the corpus's chunks — 77 walk steps at 16 spaces, 593 702 at 24,
+/// 9.9 million at 28, past 10 GB at 32. A chain is now dropped at its first position that no text carries, the check
+/// its resolution makes anyway.
+#[test]
+fn a_strict_passage_through_an_indentation_does_not_enumerate_its_cuts() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("V3_PROFILE", "1");
+    let value = format!("converter() {{\n{}value", " ".repeat(24));
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{"name": "content", "type": "text", "stored": true}],
+        "shards": 1,
+        "positions": true,
+    }))
+    .unwrap();
+    let scratch = common::scratch("lucivy_long_literal_cuts_indentation");
+    let handle = ShardedHandle::create(scratch.path().to_str().unwrap(), &config).unwrap();
+    for (i, text) in corpus().iter().enumerate() {
+        handle.add_document_json(10 + i as u64, &serde_json::json!({"content": text})).unwrap();
+    }
+    handle
+        .add_document_json(1, &serde_json::json!({"content": format!("impl S {{\n    fn {value}.map(f) }}\n}}\n")}))
+        .unwrap();
+    handle.commit().unwrap();
+    let q: QueryConfig = serde_json::from_value(serde_json::json!({
+        "type": "contains", "field": "content", "value": value, "strict_separators": true,
+    }))
+    .unwrap();
+    ld_lucivy::suffix_fst::briques::profile::reset();
+    let hits = handle.search(&q, 20, None).unwrap();
+    let steps = walk_steps(&ld_lucivy::suffix_fst::briques::profile::dump());
+    let ids = handle.node_ids_of(&hits).unwrap();
+    println!("▸ indentation de 24 espaces, stricte, avec positions : {ids:?}, {steps} pas");
+    assert!(ids.contains(&1), "[check: found-through-the-indentation] {ids:?}");
+    let max_steps = if std::env::var("LUCIVY_CHAIN_PARITY").is_ok_and(|v| v == "1") { u64::MAX } else { 20_000 };
+    assert!(steps <= max_steps, "[check: no-enumeration-of-the-indentation] {steps} walk steps");
+}
