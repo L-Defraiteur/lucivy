@@ -189,6 +189,7 @@ jobs:
           #!/bin/bash
           case "$FAKE_NPM" in
             published) echo 4.7.1 ;;
+            empty) echo "" ;;
             unknown) echo "npm error code E404" >&2; echo "npm error 404 Not Found" >&2; exit 1 ;;
             down) echo "npm error code ETIMEDOUT" >&2; echo "npm error network request failed" >&2; exit 1 ;;
           esac
@@ -199,6 +200,10 @@ jobs:
           [ "$(tag unknown)" = latest ]
           if out=$(tag down); then
             echo "::error::a registry that does not answer gave the tag '$out' instead of stopping"
+            exit 1
+          fi
+          if out=$(tag empty); then
+            echo "::error::an empty answer from npm gave the tag '$out' instead of stopping"
             exit 1
           fi
 
