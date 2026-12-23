@@ -1038,6 +1038,7 @@ fn next_token_groups(
     rem: &str,
     walk_fn: fn(&SfxFileReaderV3, &str) -> Vec<SplitCandidateV3>,
     filter_best_consumed: bool,
+    per_length: bool,
 ) -> Vec<Group> {
     let mut sub_splits = walk_fn(reader, rem);
     // Past the head, the query continues at the START of the next
@@ -1050,28 +1051,56 @@ fn next_token_groups(
     // occurrence sat in the window); the span was wrong in 8% of
     // `__init` highlights on the kernel.
     sub_splits.retain(|s| s.parent.sti == 0);
-    // **One group per consumed length, in both pipelines** (23 December 2026, the passages' loss). Tokens that
-    // consume different lengths of the remainder are different BRANCHES, not alternatives: the chunk pipeline learnt it
-    // on 23 August (`Expressi|on` against `Expres|si`), the word pipeline kept one group at the longest length ("word-
-    // stripped entries have unique prefixes, different consumed values are rare"). They are not rare: a relaxed
-    // `as the` reads `asthe`, and another document's `ast` made the group advance by 3, past the `as` the text spells,
-    // whose path was never followed — the document lost as soon as one other document sat beside it. Grouped by
-    // (consumed, where the rest starts), whatever the order the walk returns them in. Each branch is followed once per
-    // offset by `chain_docs_union` (no positions), so the branches cost no enumeration there.
-    let _ = filter_best_consumed;
-    let mut by_length: std::collections::BTreeMap<(usize, usize), Vec<u64>> = std::collections::BTreeMap::new();
-    for s in &sub_splits {
-        by_length.entry((s.query_consumed, s.remainder_start)).or_default().push(s.parent.raw_ordinal);
+    if per_length {
+        // **One group per consumed length** (23 December 2026, the passages' loss), for `chain_docs_union` only. Tokens
+        // that consume different lengths of the remainder are different BRANCHES, not alternatives: a relaxed `as the`
+        // reads `asthe`, and another document's `ast` made the word group advance by 3, past the `as` the text spells,
+        // whose path was never followed — the document lost on an index without positions as soon as one other
+        // document sat beside it. Grouped by (consumed, where the rest starts), whatever the order of the walk.
+        // `chain_docs_union` follows each branch once per offset, so the branches cost no enumeration. The chain
+        // builder keeps the groups below: with positions the sibling chains recover these occurrences, and one branch
+        // per length there would multiply the chains it enumerates (the shape of the 22 December incident).
+        let mut by_length: std::collections::BTreeMap<(usize, usize), Vec<u64>> = std::collections::BTreeMap::new();
+        for s in &sub_splits {
+            by_length.entry((s.query_consumed, s.remainder_start)).or_default().push(s.parent.raw_ordinal);
+        }
+        return by_length
+            .into_iter()
+            .rev()
+            .map(|((consumed, rem_start), mut ords)| {
+                ords.sort_unstable();
+                ords.dedup();
+                (Alts::ids(ords), consumed, rem_start)
+            })
+            .collect();
     }
-    by_length
-        .into_iter()
-        .rev()
-        .map(|((consumed, rem_start), mut ords)| {
+    let mut groups: Vec<Group> = Vec::new();
+    if filter_best_consumed {
+        // Chunk pipeline: one group per distinct consumed, each a
+        // branch of its own (sub_splits is sorted by consumed).
+        let mut i = 0;
+        while i < sub_splits.len() {
+            let consumed = sub_splits[i].query_consumed;
+            let rem_start = sub_splits[i].remainder_start;
+            let mut ords: Vec<u64> = Vec::new();
+            while i < sub_splits.len() && sub_splits[i].query_consumed == consumed {
+                ords.push(sub_splits[i].parent.raw_ordinal);
+                i += 1;
+            }
             ords.sort_unstable();
             ords.dedup();
-            (Alts::ids(ords), consumed, rem_start)
-        })
-        .collect()
+            groups.push((Alts::ids(ords), consumed, rem_start));
+        }
+    } else if let Some(best) = sub_splits.first() {
+        // Word pipeline: word-stripped entries have unique prefixes,
+        // different consumed values are rare. Collect all. (Not so rare: the index without positions takes
+        // `per_length`; the chain builder, with positions, relies on the sibling chains for the shorter ones.)
+        let mut ords: Vec<u64> = sub_splits.iter().map(|s| s.parent.raw_ordinal).collect();
+        ords.sort_unstable();
+        ords.dedup();
+        groups.push((Alts::ids(ords), best.query_consumed, best.remainder_start));
+    }
+    groups
 }
 
 /// Sorted, deduplicated `a ∩ b`.
@@ -1155,7 +1184,7 @@ pub fn chain_docs_union(
             let reached = narrow(&set, &hit, docs_of);
             union_into(&mut out, &reached);
         }
-        for (ords, _consumed, rem_start) in next_token_groups(reader, rem, walk_fn, filter_best_consumed) {
+        for (ords, _consumed, rem_start) in next_token_groups(reader, rem, walk_fn, filter_best_consumed, true) {
             let next = off + snap_to_char_boundary(rem, rem_start);
             if next <= off {
                 continue;
@@ -1287,7 +1316,7 @@ fn build_chains_from_splits(
             super::profile::bump(|c| &c.n_bcfs_walk_reqs, 1);
             if let std::collections::hash_map::Entry::Vacant(slot) = walk_memo.entry(rem_off) {
                 super::profile::bump(|c| &c.n_bcfs_walk_calls, 1);
-                let groups = next_token_groups(reader, rem, walk_fn, filter_best_consumed);
+                let groups = next_token_groups(reader, rem, walk_fn, filter_best_consumed, false);
                 slot.insert(std::sync::Arc::new(groups));
             }
             let groups = std::sync::Arc::clone(&walk_memo[&rem_off]);
