@@ -4,7 +4,7 @@
 
 Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
 
-### What's new in 4.6.4
+### What's new in 4.6.5
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
   before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.

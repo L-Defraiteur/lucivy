@@ -1,5 +1,13 @@
-Lucivy 4.6.4 — 23 December 2026
+Lucivy 4.6.5 — 23 December 2026
 ===============================
+
+- **4.6.4 was tagged but never published**: its release was stopped before any registry, because its npm tag, `v4.6`,
+  reads as a version range and npm refuses it. 4.6.5 is the same code, published under the npm tag
+  `maintenance-4.6`; `latest` stays on the 4.7 line. The release's tag, its npm tag and the releases page's Latest
+  now come from one script (`.github/scripts/release-channel.sh`), which the CI checks through `npm publish --dry-run`
+  for a version below the last one and above.
+
+The changes below, first tagged 4.6.4:
 
 - **Fix: a long value no longer explodes the memory of a search.** On an index without positions, a `contains` of a
   long value built a chain for every way of cutting it into tokens of the vocabulary, a number exponential in its
@@ -12,7 +20,7 @@ Lucivy 4.6.4 — 23 December 2026
   walk steps at 28 spaces, past 10 GB at 32. A chain now dies at its first position that no text carries, the check
   its resolution made anyway. Witness `a_strict_passage_through_an_indentation_does_not_enumerate_its_cuts`.
 - Nothing written on disk changes: an index written by 4.6.4 opens with 4.6.3.
-- Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
+- Release: a version below the published `latest` never takes the npm tag `latest`.
 - Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
 - **Fix: a search ignoring separators no longer misses a document beside a longer word.** On an index without
   positions (`positions: false`, since 4.1.0), a `contains` with separators ignored could miss a document holding the

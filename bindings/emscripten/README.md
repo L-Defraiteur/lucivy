@@ -4,7 +4,7 @@
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — it clones lucivy's own source from GitHub and indexes it in your browser.
 
-### What's new in 4.6.4
+### What's new in 4.6.5
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
   before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.
