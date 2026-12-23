@@ -431,7 +431,14 @@ fn assert_same_docs(q: &str, pipeline: &str, chains: &[TokenChainV3], union: &[u
     let mut by_chains: Vec<u32> = chains.iter().flat_map(|c| chain_docs(c, &mut lists, fetch)).collect();
     by_chains.sort_unstable();
     by_chains.dedup();
-    assert_eq!(by_chains, union, "chain parity ({pipeline}) on {q:?}: the enumerated chains against the union");
+    if pipeline == "word" {
+        // The union follows one branch per word length; the enumeration keeps one group at the longest length (the
+        // chain builder's, for the index with positions): the enumeration's documents are a part of the union's.
+        let extra: Vec<u32> = by_chains.iter().filter(|d| union.binary_search(d).is_err()).copied().collect();
+        assert!(extra.is_empty(), "chain parity (word) on {q:?}: documents of the enumeration outside the union: {extra:?}");
+    } else {
+        assert_eq!(by_chains, union, "chain parity ({pipeline}) on {q:?}: the enumerated chains against the union");
+    }
 }
 
 /// The documents of a chain: its explicit positions' document lists, the
