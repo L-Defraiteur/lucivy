@@ -1,0 +1,51 @@
+name: published crates on these engine crates
+
+# **A lucivy-core already published keeps building and answering on the engine crates of this checkout**
+# (24 December 2026): the lucivy-core published before 4.6.6 take their siblings by a range, so the day this
+# version is published they take its ld-lucivy, luciole and lucistore. Each case builds one published lucivy-core
+# as a user installs it, on this checkout's engine crates (`[patch.crates-io]`) or on crates.io's, then writes,
+# reopens and reverts a small invented index. Nothing is published here.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/compat-des-caisses-publiees']
+
+jobs:
+  case:
+    name: lucivy-core ${{ matrix.core }} on the ${{ matrix.engine }} engine
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Broken on purpose, to see the check fail on a wrong count (red first): removed once seen.
+          - { core: "4.6.2", engine: "checkout", expect: "41" }
+          - { core: "4.6.3", engine: "checkout" }
+          - { core: "4.7.0", engine: "checkout" }
+          - { core: "4.7.1", engine: "checkout" }
+          - { core: "4.6.3", engine: "published" }
+          - { core: "4.7.0", engine: "published" }
+          - { core: "4.7.1", engine: "published" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: An empty project that asks for lucivy-core ${{ matrix.core }}
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/user"; mkdir -p "$p/src"; cp ci/compat-des-caisses-publiees/main.rs "$p/src/main.rs"
+          printf '[package]\nname = "user"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\nlucivy-core = "=%s"\nserde_json = "1"\n' "${{ matrix.core }}" > "$p/Cargo.toml"
+          if [ "${{ matrix.engine }}" = checkout ]; then
+            printf '[patch.crates-io]\nld-lucivy = { path = "%s" }\nluciole = { path = "%s/luciole" }\nlucistore = { path = "%s/lucistore" }\n' "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" >> "$p/Cargo.toml"
+          fi
+          cat "$p/Cargo.toml"
+      - name: Build it as a user installs it
+        working-directory: ${{ runner.temp }}/user
+        run: |
+          cargo build --release
+          for c in ld-lucivy luciole lucistore lucivy-core; do echo "$c $(cargo pkgid -p $c 2>/dev/null | sed 's/.*[#@]//')"; done
+      - name: Write, reopen and revert a small index
+        working-directory: ${{ runner.temp }}/user
+        env:
+          EXPECT_AFTER_REVERT: ${{ matrix.expect || '40' }}
+        run: ./target/release/user "$RUNNER_TEMP/index"
