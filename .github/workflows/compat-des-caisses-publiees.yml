@@ -18,8 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Broken on purpose, to see the check fail on a wrong count (red first): removed once seen.
-          - { core: "4.6.2", engine: "checkout", expect: "41" }
+          - { core: "4.6.2", engine: "checkout" }
           - { core: "4.6.3", engine: "checkout" }
           - { core: "4.7.0", engine: "checkout" }
           - { core: "4.7.1", engine: "checkout" }
