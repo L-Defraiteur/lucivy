@@ -202,6 +202,37 @@ jobs:
             exit 1
           fi
 
+  # **The published crates build as a user installs them** (23 December 2026): lucivy-core 4.6.5 was refused by
+  # crates.io at its publication, because its `ld-lucivy = "4.6.5"` let cargo take the newer ld-lucivy 4.7.1, which
+  # lacks a function 4.6.5 calls; and every published lucivy-core already took the newest engine of the 4.x line.
+  # Each crate pins its siblings exactly (`=`), and the crates are packaged and built together as crates.io sees them.
+  crates-as-installed:
+    name: crates as installed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Each published crate pins its siblings exactly
+        run: |
+          python3 - <<'CHECK'
+          import pathlib, re, sys
+          loose = []
+          for toml in ["Cargo.toml", "luciole/Cargo.toml", "lucistore/Cargo.toml", "lucivy_core/Cargo.toml", "sparse_vector/Cargo.toml"]:
+              for n, line in enumerate(pathlib.Path(toml).read_text().splitlines(), 1):
+                  if "path =" in line and "version =" in line:
+                      v = re.search(r'version = "([^"]*)"', line).group(1)
+                      if not v.startswith("="):
+                          loose.append(f"{toml}:{n}: {line.strip()}")
+          if loose:
+              print("::error::a published crate takes a sibling by a range; pin it with =:")
+              print("\n".join(loose))
+              sys.exit(1)
+          CHECK
+      - name: The published crates package and build as crates.io sees them
+        run: cargo package -p luciole -p lucistore -p ld-lucivy -p lucivy-core -p sparse-vector
+
   thread-spawn-audit:
     runs-on: ubuntu-latest
     name: thread-spawn-audit
