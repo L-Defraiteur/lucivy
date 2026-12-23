@@ -10,6 +10,9 @@ Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the
   before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.
 - **A search ignoring separators no longer misses a document** on an index without positions, when another word of
   the index extended one of its words. No index has to be rebuilt.
+- **An older lucivy opens an index a newer one created**, when it reads its form: since 4.6.0 a new tagged index
+  was refused by every older version, even one patch back. Indexes already marked stay refused by older versions until
+  4.6.5 commits on them once.
 
 ### What's new in 4.6.3
 

@@ -1,12 +1,23 @@
 Lucivy 4.6.5 — 23 December 2026
 ===============================
 
+- **Fix: an older lucivy can open an index a newer one created, when it reads its form.** Since 4.6.0, a new index
+  with tagged generations (`commit_tagged`) recorded, as the oldest lucivy allowed to open it (`min_lucivy`), the
+  version that created it. Going back one version therefore refused the index: an index created by 4.6.4 could not be
+  opened by 4.6.3, which reads every one of its files; one created by 4.7.1 could not be opened by 4.7.0. Who is
+  touched: anyone who goes back to an older version on an index a newer one created. What happens: opening it fails
+  with "this index needs lucivy X or newer"; lucivy deletes and changes nothing, and the index stays whole for the
+  newer version. What 4.6.5 changes: the mark is now the oldest version that reads the written form (4.6.3 for
+  this line), and a commit by 4.6.5 lowers a mark that 4.6.0 to 4.6.4 set too high. An index already marked stays
+  refused by the versions older than its mark until 4.6.5 commits on it once. An application that opens an index
+  and, on failure, creates a new one in its place must tell a refusal from an absent index: the refusal is an error,
+  never a sign that there is no index.
 - **4.6.4 was tagged but never published**: its release stopped at the build, for want of an arm64 Mac, before any
   registry. Rereading it then showed that its npm tag, `v4.6`, would have been refused: npm reads it as a version
-  range. 4.6.5 is the same code, published under the npm tag `maintenance-4.6`; `latest` stays on the 4.7 line, and
-  a registry that does not answer now stops the publication rather than giving `latest`. The release's tag, its npm tag and the releases page's Latest
-  now come from one script (`.github/scripts/release-channel.sh`), which the CI checks through `npm publish --dry-run`
-  for a version below the last one and above.
+  range. 4.6.5 carries the changes of 4.6.4 below, plus the fix above, under the npm tag `maintenance-4.6`; `latest`
+  stays on the 4.7 line, and a registry that does not answer now stops the publication rather than giving `latest`.
+  The release's npm tag and the releases page's Latest come from one script (`.github/scripts/release-channel.sh`),
+  which the CI checks through `npm publish --dry-run` for a version below the last one and above.
 
 The changes below, first tagged 4.6.4:
 
