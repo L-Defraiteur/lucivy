@@ -13,6 +13,7 @@ Lucivy 4.6.4 — 23 December 2026
   its resolution made anyway. Witness `a_strict_passage_through_an_indentation_does_not_enumerate_its_cuts`.
 - Nothing written on disk changes: an index written by 4.6.4 opens with 4.6.3.
 - Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
+- Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
 
 Lucivy 4.6.3 — 15 December 2026
 ===============================
