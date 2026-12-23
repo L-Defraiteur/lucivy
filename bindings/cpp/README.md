@@ -8,6 +8,8 @@ Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the
 
 - **A long value no longer explodes the memory of a search**, on an index without positions (48 letters: past 24 GB
   before, 0.01 s now), nor a strict passage through an indentation on an index with positions. Same results.
+- **A search ignoring separators no longer misses a document** on an index without positions, when another word of
+  the index extended one of its words. No index has to be rebuilt.
 
 ### What's new in 4.6.3
 

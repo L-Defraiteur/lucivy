@@ -14,13 +14,12 @@ Lucivy 4.6.4 — 23 December 2026
 - Nothing written on disk changes: an index written by 4.6.4 opens with 4.6.3.
 - Release: a version below the published `latest` goes to npm under `v<major>.<minor>`, never `latest`.
 - Docs: the equal-chunk tokenizer's example imports only what it uses (its doctest failed).
-- **Known limitation, not fixed in this version** (as in 4.6.3 and 4.7.0): on an index **without positions**, a relaxed
-  `contains` (separators ignored) at distance 0 may miss the documents where the same characters are written with
-  other separators — other spaces, other line breaks, other punctuation. The document the passage was copied from is
-  found; another one where it is spelled with a different indentation may not be (8 of 130 relaxed passages of 8 to
-  300 bytes in our comparison, each missing one or two documents). An index **with positions** finds them all. Ticket
-  `docs/lucivy/tickets/2026-12-23-sans-positions-un-passage-relache-manque-les-documents-aux-autres-separateurs.md`
-  in the rag3db repository; the fix goes into the next version.
+- **Fix: a search ignoring separators no longer misses a document beside a longer word.** On an index without
+  positions (`positions: false`, since 4.1.0), a `contains` with separators ignored could miss a document holding the
+  value word for word, when another word of the index extended one of its words — `as` beside `ast`, `texte` beside
+  `textes`, `1` beside `10`. Indexes with positions, the default setting, returned the right documents. The search
+  now follows every length a next word may take. Nothing written on disk changes: no index has to be rebuilt.
+  Witnesses `a_passage_is_found_beside_a_document_with_a_longer_word` and `every_copied_passage_finds_its_document`.
 
 Lucivy 4.6.3 — 15 December 2026
 ===============================
