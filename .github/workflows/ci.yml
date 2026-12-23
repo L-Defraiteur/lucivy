@@ -144,9 +144,10 @@ jobs:
           ! grep -qE "MISMATCH|FAIL" /tmp/gt.txt
 
   # **Where a version goes when it is published** (23 December 2026): the npm tag and the releases page's Latest of
-  # a version below the last one had never run before a release; the 4.6.4 tag was refused by npm (`v4.6` reads as a
+  # a version below the last one had never run before a release. The 4.6.4 release stopped at the build, for want of an
+  # arm64 Mac, before its npm tag reached npm; rereading it showed that npm would have refused it (`v4.6` reads as a
   # SemVer range). The computed tag goes through `npm publish --dry-run`, for a version below the published `latest`
-  # and one above, and the Latest choice is checked on both.
+  # and one above; a registry that does not answer stops it; the Latest choice is checked on both.
   release-channel:
     name: release channel
     runs-on: ubuntu-latest

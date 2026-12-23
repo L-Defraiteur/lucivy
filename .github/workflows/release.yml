@@ -192,13 +192,14 @@ jobs:
             if npm view "$name@$version" version >/dev/null 2>&1; then
               echo "$name@$version already published, skipping"
             else
-              tag=$(bash "$GITHUB_WORKSPACE/.github/scripts/release-channel.sh" npm-tag "$name" "$version")
+              tag=$(bash "$GITHUB_WORKSPACE/.github/scripts/release-channel.sh" npm-tag "$name" "$version") || return 1
               echo "$name@$version under the npm tag $tag"
               npm publish --access public --tag "$tag" $auth
             fi
           }
+          # `set -e` does not hold inside a function called from `&&`: each failure is returned and stops here.
           for dir in npm/*/; do
-            (cd "$dir" && publish_if_missing)
+            (cd "$dir" && publish_if_missing) || exit 1
           done
           publish_if_missing
 
@@ -247,7 +248,7 @@ jobs:
           if npm view "$name@$version" version >/dev/null 2>&1; then
             echo "$name@$version already published, skipping"
           else
-            tag=$(bash "$GITHUB_WORKSPACE/.github/scripts/release-channel.sh" npm-tag "$name" "$version")
+            tag=$(bash "$GITHUB_WORKSPACE/.github/scripts/release-channel.sh" npm-tag "$name" "$version") || exit 1
             echo "$name@$version under the npm tag $tag"
             npm publish --access public --tag "$tag" $auth
           fi
