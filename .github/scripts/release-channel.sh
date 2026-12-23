@@ -24,7 +24,12 @@ case "${1:-}" in
       # stops the publication: an empty answer would give `latest`, and every install would take this version.
       err=$(mktemp)
       if latest=$(npm view "$name" dist-tags.latest 2>"$err"); then
-        :
+        if [ -z "$latest" ]; then
+          # A package npm knows always has a `latest`: an empty answer is a registry that did not say it.
+          echo "release-channel: npm gave no published latest for $name; nothing is published" >&2
+          rm -f "$err"
+          exit 1
+        fi
       elif grep -q "code E404" "$err"; then
         latest=""
       else
