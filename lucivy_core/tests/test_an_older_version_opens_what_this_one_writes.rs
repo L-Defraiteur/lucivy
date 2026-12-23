@@ -11,9 +11,9 @@ mod common;
 use lucivy_core::query::SchemaConfig;
 use lucivy_core::sharded_handle::ShardedHandle;
 
-/// The oldest published lucivy that reads every file this line writes: 4.6.3 opens an index tagged by 4.6.4, the same
-/// form (seen on 23 December 2026, both ways).
-const OLDEST_READER: &str = "4.6.3";
+/// The oldest published lucivy that reads every file this line writes: 4.7.0, whose written form 4.7.1 keeps (4.7.1
+/// changed the search only).
+const OLDEST_READER: &str = "4.7.0";
 
 fn config() -> SchemaConfig {
     serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 4 })).unwrap()

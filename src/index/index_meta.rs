@@ -514,14 +514,14 @@ pub fn kept_tagged_generations(directory: &dyn crate::Directory) -> Vec<u64> {
 pub const TAGGED_FLOORS_SINCE: &str = "4.6.0";
 
 /// **The oldest lucivy that reads every file this version writes** (23 December 2026): the mark of a tagged index, never
-/// the version that wrote it — an index created by 4.6.4 said 4.6.4, and 4.6.3, which reads all of it, refused it.
+/// the version that wrote it — an index created by 4.7.1 said 4.7.1, and 4.7.0, which reads all of it, refused it.
 /// Raised by any change of the written form (a file, a field of a meta, an encoding), and never below
 /// `TAGGED_FLOORS_SINCE`.
-pub const WRITTEN_FORM_SINCE: &str = "4.6.3";
+pub const WRITTEN_FORM_SINCE: &str = "4.7.0";
 
 /// **The `min_lucivy` a tagged meta is written with**, from the one it says; `None` keeps it. The floor of the written
 /// form when it says none, an older one, or one that a version no newer than this one set too high (4.6.0 to 4.6.4
-/// marked a new tagged index with their own version); a newer version's mark is kept, its index is refused anyway.
+/// marked a new tagged index with their own version, 4.7.0 and 4.7.1 too); a newer version's mark is kept, its index is refused anyway.
 pub fn tagged_mark(current: Option<&str>) -> Option<String> {
     let parse = |v: &str| -> Vec<u64> {
         v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
