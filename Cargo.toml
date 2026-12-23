@@ -47,7 +47,7 @@ regex = { version = "1.5.5", default-features = false, features = [
 regex-syntax = "0.8"
 aho-corasick = "1.0"
 tantivy-fst = "0.5"
-lucivy-fst = { version = "0.1.1", path = "lucivy-fst", features = ["levenshtein"] }
+lucivy-fst = { version = "=0.1.1", path = "lucivy-fst", features = ["levenshtein"] }
 memmap2 = { version = "0.9.0", optional = true }
 lz4_flex = { version = "0.11", default-features = false, optional = true }
 zstd = { version = "0.13", optional = true, default-features = false }
@@ -59,7 +59,7 @@ fs4 = { version = "0.13.1", optional = true }
 levenshtein_automata = "0.2.1"
 uuid = { version = "1.0.0", features = ["v4", "serde"] }
 flume = "0.11"
-luciole = { version = "4.7.2", path = "luciole" }
+luciole = { version = "=4.7.2", path = "luciole" }
 num_cpus = "1.13.1"
 tokio = { version = "1.37", default-features = false, features = ["fs", "io-util"], optional = true }
 futures = "0.3.25"
@@ -84,12 +84,12 @@ measure_time = "0.9.0"
 arc-swap = "1.5.0"
 bon = "3.3.1"
 
-columnar = { version = "0.27.0", path = "./columnar", package = "ld-lucivy-columnar" }
-stacker = { version = "0.27.0", path = "./stacker", package = "ld-lucivy-stacker" }
-query-grammar = { version = "0.27.0", path = "./query-grammar", package = "ld-lucivy-query-grammar" }
-lucivy-bitpacker = { version = "0.27.0", path = "./bitpacker", package = "ld-lucivy-bitpacker" }
-common = { version = "0.27.0", path = "./common/", package = "ld-lucivy-common" }
-tokenizer-api = { version = "0.27.0", path = "./tokenizer-api", package = "ld-lucivy-tokenizer-api" }
+columnar = { version = "=0.27.0", path = "./columnar", package = "ld-lucivy-columnar" }
+stacker = { version = "=0.27.0", path = "./stacker", package = "ld-lucivy-stacker" }
+query-grammar = { version = "=0.27.0", path = "./query-grammar", package = "ld-lucivy-query-grammar" }
+lucivy-bitpacker = { version = "=0.27.0", path = "./bitpacker", package = "ld-lucivy-bitpacker" }
+common = { version = "=0.27.0", path = "./common/", package = "ld-lucivy-common" }
+tokenizer-api = { version = "=0.27.0", path = "./tokenizer-api", package = "ld-lucivy-tokenizer-api" }
 sketches-ddsketch = { version = "0.3.0", features = ["use_serde"] }
 hyperloglogplus = { version = "0.4.1", features = ["const-loop"] }
 fnv = "1.0.7"

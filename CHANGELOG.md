@@ -13,6 +13,13 @@ Lucivy 4.7.2 — 23 December 2026
   mark that 4.6.0 to 4.7.1 set too high. An index already marked stays refused by the versions older than its mark
   until 4.7.2 commits on it once. An application that opens an index and, on failure, creates a new one in its place
   must tell a refusal from an absent index: the refusal is an error, never a sign that there is no index.
+- **Fix: each published crate takes its sibling crates at their exact version.** `lucivy-core`, `ld-lucivy`,
+  `luciole`, `lucistore` and `sparse-vector` took each other by a range (`ld-lucivy = "4.7.1"` reads as `^4.7.1`), so
+  cargo gave every published `lucivy-core` the newest engine of the 4.x line: asking for `lucivy-core = "=4.6.3"`
+  brought `ld-lucivy 4.7.1`, a mix nobody had tested, and a `lucivy-core` that calls a newer function failed to build
+  (crates.io refused `lucivy-core 4.6.5`, published whole as 4.6.6). From 4.7.2 every sibling is taken at `=` its
+  version; the CI checks the pins and packages the crates as crates.io sees them. The crates published before keep
+  their ranges: they take the 4.7.2 crates, which keep every function they call.
 - Release: an npm tag that reads as a version range (`v4.6`) is refused by npm, so a version below the published
   `latest` now goes under `maintenance-<major>.<minor>`; a registry that does not answer, or answers nothing, stops
   the publication rather than giving `latest`; the releases page marks Latest only the highest version. One script
