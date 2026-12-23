@@ -525,15 +525,15 @@ pub const WRITTEN_FORM_SINCE: &str = "4.6.3";
 pub const DEFERRED_FORM_SINCE: &str = "4.7.0";
 
 /// **The `min_lucivy` a tagged meta is written with**, from the one it says; `None` keeps it. The floor of the form
-/// being written — `DEFERRED_FORM_SINCE` while syncs are deferred, `WRITTEN_FORM_SINCE` otherwise — when it says none,
+/// being written — `DEFERRED_FORM_SINCE` when its directory defers its syncs (`deferred`), `WRITTEN_FORM_SINCE`
+/// otherwise — when it says none,
 /// an older one, or one that a version no newer than this one set (4.6.0 to 4.7.1 marked a new tagged index with their
 /// own version); a newer version's mark is kept, its index is refused anyway.
-pub fn tagged_mark(current: Option<&str>) -> Option<String> {
+pub fn tagged_mark(current: Option<&str>, deferred: bool) -> Option<String> {
     let parse = |v: &str| -> Vec<u64> {
         v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
     };
-    let floor =
-        if crate::directory::deferred_sync::any_deferring() { DEFERRED_FORM_SINCE } else { WRITTEN_FORM_SINCE };
+    let floor = if deferred { DEFERRED_FORM_SINCE } else { WRITTEN_FORM_SINCE };
     match current.map(parse) {
         Some(v) if v == parse(floor) => None,
         Some(v) if v > parse(env!("CARGO_PKG_VERSION")) => None,

@@ -527,6 +527,10 @@ impl Directory for MmapDirectory {
         Ok(self.inner.watch(watch_callback))
     }
 
+    fn defers_syncs(&self) -> bool {
+        crate::directory::deferred_sync::defers_under(&self.inner.root_path)
+    }
+
     #[cfg(windows)]
     fn sync_directory(&self) -> Result<(), io::Error> {
         // On Windows, it is not necessary to fsync the parent directory to

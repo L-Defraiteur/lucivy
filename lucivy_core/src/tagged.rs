@@ -69,7 +69,8 @@ fn valid_generations(own: &[u64], root_kept: &[u64]) -> Vec<u64> {
 fn marked_for_floors(meta: &[u8]) -> Result<Vec<u8>, String> {
     let mut value: serde_json::Value = serde_json::from_slice(meta).map_err(|e| e.to_string())?;
     // The floor of the written form, never the version that wrote the meta (23 December 2026): `tagged_mark`.
-    let Some(mark) = ld_lucivy::index::tagged_mark(value["index_settings"]["min_lucivy"].as_str()) else {
+    // A kept meta brought back was durable when it was kept: the durable floor.
+    let Some(mark) = ld_lucivy::index::tagged_mark(value["index_settings"]["min_lucivy"].as_str(), false) else {
         return Ok(meta.to_vec());
     };
     value["index_settings"]["min_lucivy"] = serde_json::Value::String(mark);

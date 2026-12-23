@@ -362,6 +362,10 @@ impl Directory for ManagedDirectory {
         Ok(())
     }
 
+    fn defers_syncs(&self) -> bool {
+        self.directory.defers_syncs()
+    }
+
     fn persist_pending(&self) -> io::Result<()> {
         self.persist_managed_paths()?;
         self.directory.persist_pending()

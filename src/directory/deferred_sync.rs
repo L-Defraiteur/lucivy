@@ -70,10 +70,11 @@ fn deferring_root(map: &BTreeMap<PathBuf, Root>, path: &Path) -> Option<PathBuf>
     map.iter().find(|(root, r)| r.depth > 0 && path.starts_with(root)).map(|(root, _)| root.clone())
 }
 
-/// Whether some index root of this process defers its syncs now (between a [`begin`] and its [`end`]): a meta written
-/// then is not durable, and says so to an older lucivy (`index::tagged_mark`).
-pub fn any_deferring() -> bool {
-    registry().lock().unwrap_or_else(|e| e.into_inner()).values().any(|r| r.depth > 0)
+/// Whether a write under `path` defers its sync now (a root that holds it is between a [`begin`] and its [`end`]):
+/// a meta written there is not durable, and says so to an older lucivy (`index::tagged_mark`). Only that index: one
+/// that defers beside it changes nothing here.
+pub fn defers_under(path: &Path) -> bool {
+    deferring_root(&registry().lock().unwrap_or_else(|e| e.into_inner()), path).is_some()
 }
 
 /// Whether a write at `path` defers its sync now; if so, it is remembered (the file, and its directory).

@@ -199,6 +199,12 @@ pub trait Directory: DirectoryClone + fmt::Debug + Send + Sync + 'static {
     /// effectively stored durably.
     fn sync_directory(&self) -> io::Result<()>;
 
+    /// Whether this directory defers its syncs now (`deferred_sync`, between a `commit_visible`'s begin and end): what
+    /// it writes then is not durable. Only a directory on a disk defers; a wrapper answers for the one it wraps.
+    fn defers_syncs(&self) -> bool {
+        false
+    }
+
     /// Acquire a lock in the directory given in the [`Lock`].
     ///
     /// The method is blocking or not depending on the [`Lock`] object.
