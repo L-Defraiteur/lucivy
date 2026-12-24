@@ -399,8 +399,12 @@ impl Node for SaveMetasNode {
         vec![PortDef::trigger("done")]
     }
     fn execute(&mut self, ctx: &mut NodeContext) -> Result<(), String> {
-        self.shared.save_metas(self.opstamp, self.payload.clone())
+        let wrote = self.shared.save_metas(self.opstamp, self.payload.clone())
             .map_err(|e| format!("save_metas: {e}"))?;
+        // An explicit merge after a refused commit is not a success: its meta.json was not written.
+        if !wrote && self.shared.commit_refused.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("save_metas: meta.json not written, the last commit failed: roll back or commit first".into());
+        }
         ctx.info(&format!("saved at opstamp {}", self.opstamp));
         ctx.trigger("done");
         Ok(())
