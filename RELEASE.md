@@ -31,7 +31,9 @@ explicit go from the maintainer.
    committed first; then the full pass and its review run on that head; then that head, and no other, is tagged. No
    commit goes between the pass and the tag, not even a `.md`: a commit after the pass is a new head, and it is
    tested and reviewed again.
-8. Write the release notes in a file (a short summary drawn from the CHANGELOG): they become the tag's message and the
+8. **No tag while a check of `main` is red, pending or cancelled**: the tag's commit is on `main`, and every check of
+   `main` and of the tag's pull request is green first.
+9. Write the release notes in a file (a short summary drawn from the CHANGELOG): they become the tag's message and the
    text of the release page.
 
 ## Credentials

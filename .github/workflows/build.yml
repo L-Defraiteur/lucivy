@@ -4,23 +4,21 @@
 # and the wasm package.
 #
 # Runs on a pull request to main (so a release branch is built on the five
-# platforms before it lands), on a push to main that touches the bindings, by
-# hand, and called by release.yml — whose publish jobs take these very
-# artefacts: a called workflow's jobs belong to the caller's run. Publishes
-# nothing itself.
+# platforms before it lands), by hand, and called by release.yml — whose
+# publish jobs take these very artefacts: a called workflow's jobs belong to
+# the caller's run. Publishes nothing itself.
+#
+# Not on a push to main (24 December 2026, Lucie: never show red on our main):
+# merges are fast-forward, so the commit of main is the very commit its pull
+# request built, and its green checks stay attached to it. A push build only
+# rebuilt that commit, and a macOS runner that never came turned main red for
+# nothing.
 
 name: build
 
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build.yml'
-      - 'bindings/nodejs/**'
-      - 'bindings/python/**'
-      - 'bindings/emscripten/**'
   workflow_call:
   workflow_dispatch:
 
