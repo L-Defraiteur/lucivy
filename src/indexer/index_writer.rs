@@ -549,16 +549,12 @@ impl<D: Document> IndexWriter<D> {
             let _ = scheduler.wait(rx, "rollback_flush");
         }
 
-        // A fold of the shard dictionary still running ends, and its meta.json is written, before the updater goes.
-        self.index.dictionary_fold().wait_settled();
-
-        // Now all workers are idle. Kill the segment updater.
+        // Now all workers are idle. Kill the segment updater first (24 December 2026, review of `8d635a9`): a fold
+        // still running then finds no updater to write its meta.json — written, it named the segments a failed commit
+        // had marked committed in RAM, and the rollback committed what it undid. Then wait for the fold alone; the
+        // new writer below opens the dictionary afresh from the meta on disk.
         self.segment_updater.kill();
-
-        // The shard dictionary goes back to the meta on disk, afresh (24 December 2026): the commit rolled back may
-        // have named its pairs in RAM, and its ids are minted. Kept, a reload would keep a dictionary ahead of the
-        // disk for good, and the next ids minted would leave a hole where these were.
-        self.index.reload_sfx_dictionary()?;
+        self.index.dictionary_fold().wait_idle();
 
         // take the directory lock to create a new index_writer.
         let directory_lock = self
