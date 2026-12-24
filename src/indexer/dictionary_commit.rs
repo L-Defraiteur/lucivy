@@ -32,7 +32,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::directory::Directory;
+use crate::directory::error::LockError;
+use crate::directory::{Directory, Lock, META_LOCK};
 use crate::index::Index;
 use crate::suffix_fst::dictionary::{decode_minted_texts, find_pair, pair_file_names, DICTIONARY_SFX_VERSION, SfxDictionary, LEGACY_MINTED_SFX_EXT, LEGACY_MINTED_TEXTS_EXT, MINTED_SFX_EXT, MINTED_TEXTS_EXT};
 use crate::suffix_fst::dictionary_compact::{choose_compaction, compact_generations, compact_parts, compact_parts_keeping, generation_bytes, generation_sfx_bytes, remove_leftovers, write_generation};
@@ -435,11 +436,32 @@ pub(crate) fn compact_dead_texts(
 /// `meta.json` just written no longer names — folded into a generation it
 /// does name. A pair still named on disk stays, whatever the live
 /// dictionary says: a crash before the next commit reopens from the disk.
+///
+/// **Under the meta lock, tried, never waited for** (24 December 2026). A
+/// reader reloading holds `META_LOCK` from its read of `meta.json` to the
+/// opening of the dictionary it names: deleted in between, a pair that meta
+/// still named was skipped, and the reader answered nothing for its words,
+/// without an error, until its next reload (ticket
+/// `2026-12-24-un-dictionnaire-ouvert-pendant-un-repli-peut-perdre-des-paires-en-silence`).
+/// A busy lock deletes nothing this turn, as the collection does
+/// (`ManagedDirectory::garbage_collect`, never blocking since 4.6.1): the
+/// pairs no meta names wait for the next call — the next commit, fold or
+/// compaction — which walks the committed segments again. A pair left so is
+/// never read: no meta names it, and only named pairs are opened.
 pub(crate) fn delete_consumed_pairs(shared: &Arc<SegmentUpdaterShared>) -> crate::Result<()> {
     let index = &shared.index;
     if index.settings().sfx_version != DICTIONARY_SFX_VERSION {
         return Ok(());
     }
+    let try_meta_lock = Lock { filepath: META_LOCK.filepath.clone(), is_blocking: false };
+    let _meta_lock = match index.directory().acquire_lock(&try_meta_lock) {
+        Ok(lock) => lock,
+        Err(LockError::LockBusy) => {
+            log::info!("Consumed dictionary pairs kept this turn: a reader holds the meta lock");
+            return Ok(());
+        }
+        Err(err) => return Err(crate::LucivyError::from(err)),
+    };
     let written = shared.load_meta();
     let Some(dict) = written.sfx_dictionary.as_ref() else { return Ok(()) };
     let mut named: HashSet<String> = dict.pending_segments.iter().cloned().collect();
