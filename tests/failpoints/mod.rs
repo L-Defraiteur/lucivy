@@ -264,3 +264,98 @@ fn the_collection_never_deletes_generations_json_written_while_it_runs() {
     fail::remove("ManagedDirectory::gc_before_delete");
     assert!(path.exists(), "the collection deleted generations.json, written while it ran");
 }
+
+/// The texts the live dictionary of `index` holds for `field`: what a search of the dictionary can find.
+fn dictionary_texts(index: &Index, field: ld_lucivy::schema::Field) -> std::collections::HashSet<String> {
+    let Some(dictionary) = index.sfx_dictionary() else { return Default::default() };
+    let Some(part) = dictionary.field(field.field_id()) else { return Default::default() };
+    let Some(texts) = part.termtexts_reader() else { return Default::default() };
+    texts.iter().map(|(_, text, _)| text.to_string()).collect()
+}
+
+/// **An index opened while a fold lands still finds the words of the folded pairs** (24 December 2026). `Index::open`
+/// reads `meta.json` and then opens the shard dictionary it names, without the meta lock the reload takes. The door
+/// `Index::open#before_dictionary` holds a second `Index` between the two while the writer folds the pending pair
+/// that `meta.json` named, writes the new `meta.json`, deletes the consumed pair and collects. Released, the second
+/// index must find the word of that pair, at its first search and after a reload.
+#[test]
+fn test_failpoints_an_index_opened_while_a_fold_lands_finds_the_folded_words() -> ld_lucivy::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+    use ld_lucivy::suffix_fst::dictionary::find_pair;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+
+    // 1. The fold slot is held through the first commit: its pair stays pending in `meta.json`.
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    writer.add_document(doc!(text => "quillmarrow under the copper lantern"))?;
+    writer.commit()?;
+    let pending = index.load_metas()?.sfx_dictionary.expect("a dictionary").pending_segments;
+    assert!(!pending.is_empty(), "meta.json names the first commit's pair as pending");
+    index.dictionary_fold().finish();
+
+    // 2. A second `Index` on the same directory, held after it read `meta.json`.
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::open#before_dictionary", move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    let path = dir.path().to_path_buf();
+    let opener = std::thread::spawn(move || Index::open(MmapDirectory::open(&path).unwrap()));
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the second index reached the door");
+
+    // 3. Meanwhile the writer commits again: the fold takes both pairs, `meta.json` names the generation, the consumed
+    // pairs are deleted, the files collected.
+    writer.add_document(doc!(text => "a heron folds its wings at dusk"))?;
+    writer.commit()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        index.dictionary_fold().wait_settled();
+        let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+        let folded = on_disk.pending_segments.iter().all(|u| !pending.contains(u));
+        let deleted = pending.iter().all(|u| find_pair(index.directory(), u, text.field_id()).is_none());
+        if folded && deleted {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the fold did not land: {on_disk:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    writer.garbage_collect_files()?;
+
+    // 4. Released: a reader of the second index, a search, a reload, a search.
+    release_tx.send(()).unwrap();
+    let opened = opener.join().unwrap()?;
+    fail::remove("Index::open#before_dictionary");
+    let held_after_open = dictionary_texts(&opened, text);
+    eprintln!("dictionary held by the second index right after Index::open: {} texts, \"quillmarrow\" {}; its meta: {:?}",
+        held_after_open.len(),
+        if held_after_open.contains("quillmarrow") { "present" } else { "absent" },
+        opened.sfx_dictionary().map(|d| d.meta().clone()));
+    let query = ContainsQueryV3::new(text, "quillmarrow".to_string());
+    let reader = opened.reader()?;
+    let first = reader.searcher().search(&query, &Count)?;
+    let held_after_reader = dictionary_texts(&opened, text);
+    eprintln!("after reader(): {first} document(s) found, dictionary {} texts, \"quillmarrow\" {}",
+        held_after_reader.len(), if held_after_reader.contains("quillmarrow") { "present" } else { "absent" });
+    reader.reload()?;
+    let after_reload = reader.searcher().search(&query, &Count)?;
+    eprintln!("after reload(): {after_reload} document(s) found");
+    assert_eq!(first, 1, "the second index finds the word of the folded pair at its first search");
+    assert_eq!(after_reload, 1, "and after a reload");
+    Ok(())
+}
