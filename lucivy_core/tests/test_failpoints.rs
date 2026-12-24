@@ -288,3 +288,115 @@ fn a_revert_while_a_reader_of_the_same_handle_reloads_leaves_the_dictionary_of_t
     assert_eq!(nodes("aldertwine"), vec![1], "and the word kept finds its own");
     index.close().unwrap();
 }
+
+/// Hold, once, the first thread that passes the door `name`, until the returned sender is used.
+fn hold_at(name: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback(name, move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    (reached_rx, release_tx)
+}
+
+fn contains_nodes(index: &ShardedHandle, word: &str) -> Vec<u64> {
+    let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": word })).unwrap();
+    let mut n = index.node_ids_of(&index.search(&q, 100, None).unwrap()).unwrap();
+    n.sort();
+    n
+}
+
+/// **A search on the same handle while a commit is between its swap of the dictionary and its `meta.json` loses no
+/// word** (24 December 2026). Every `ShardedHandle::search` reads `meta.json` for its residency (`residency`,
+/// `searchable_segment_metas`, `Index::load_metas`), and so refreshes the dictionary of the shard's `Index` — the
+/// one the commit then writes. The door `commit::after_fold_new_texts` holds the commit (a fold already running: the
+/// slot is held) while a search runs on the same handle; after the commit and a reopen, the word of the commit is
+/// found.
+#[test]
+fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-during-commit");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a heron over the marsh" })).unwrap();
+    index.commit().unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    fold.wait_settled();
+
+    assert!(fold.begin(), "the fold slot is free");
+    let (reached, release) = hold_at("commit::after_fold_new_texts");
+    std::thread::scope(|s| {
+        let commit = s.spawn(|| {
+            index.add_document_json(2, &serde_json::json!({ "content": "wickerlume by the sluice gate" })).unwrap();
+            index.commit()
+        });
+        reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the commit reached the door");
+        let during = contains_nodes(&index, "heron");
+        eprintln!("a search during the held commit: {during:?}");
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+    });
+    fail::remove("commit::after_fold_new_texts");
+    fold.finish();
+    let here = contains_nodes(&index, "wickerlume");
+    index.close().unwrap();
+    let reopened = ShardedHandle::open(&path).unwrap();
+    let after = contains_nodes(&reopened, "wickerlume");
+    eprintln!("the word of the commit: {here:?} on the same handle, {after:?} after a reopen");
+    assert_eq!(here, vec![2], "found on the same handle");
+    assert_eq!(after, vec![2], "and after a reopen: not lost on disk");
+    reopened.close().unwrap();
+}
+
+/// **A search while a large commit folds in the commit itself loses no word** (24 December 2026). Past
+/// `LUCIVY_DICT_MAX_PENDING` pending pairs (64; 1 here), the commit folds them on its own thread, between
+/// `fold_new_texts` and `save_metas`: the case of a large indexing. The door `fold_once::before_swap` holds that fold
+/// after it wrote its generation, while a search runs on the same handle; after the commit and a reopen, the words
+/// of every pair are found.
+#[test]
+fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
+    let _scenario = fail::FailScenario::setup();
+    std::env::set_var("LUCIVY_DICT_MAX_PENDING", "1");
+    let dir = common::scratch("search-during-commit-fold");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    // The first pair stays pending (no background fold), so that the second commit has two and folds in the commit.
+    assert!(fold.begin(), "the fold slot is free");
+    index.add_document_json(1, &serde_json::json!({ "content": "brackenhollow past the mill" })).unwrap();
+    index.commit().unwrap();
+    fold.finish();
+
+    let (reached, release) = hold_at("fold_once::before_swap");
+    std::thread::scope(|s| {
+        let commit = s.spawn(|| {
+            index.add_document_json(2, &serde_json::json!({ "content": "tidewhistle at the harbour mouth" })).unwrap();
+            index.commit()
+        });
+        reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the commit's fold reached the door");
+        let during = contains_nodes(&index, "brackenhollow");
+        eprintln!("a search during the commit's fold: {during:?}");
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+    });
+    fail::remove("fold_once::before_swap");
+    std::env::remove_var("LUCIVY_DICT_MAX_PENDING");
+    let here = (contains_nodes(&index, "brackenhollow"), contains_nodes(&index, "tidewhistle"));
+    index.close().unwrap();
+    let reopened = ShardedHandle::open(&path).unwrap();
+    let after = (contains_nodes(&reopened, "brackenhollow"), contains_nodes(&reopened, "tidewhistle"));
+    eprintln!("the words of the two pairs: {here:?} on the same handle, {after:?} after a reopen");
+    assert_eq!(here, (vec![1], vec![2]), "found on the same handle");
+    assert_eq!(after, (vec![1], vec![2]), "and after a reopen: not lost on disk");
+    reopened.close().unwrap();
+}
