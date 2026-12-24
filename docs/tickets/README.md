@@ -13,3 +13,4 @@ le corrige.
 | [2026-11-08-un-test-de-corpus-sans-son-corpus-passe-vert](2026-11-08-un-test-de-corpus-sans-son-corpus-passe-vert.md) | corrigé, PR #22 |
 | [2026-11-08-close-sort-sur-l-erreur-sans-arreter-ses-pools](2026-11-08-close-sort-sur-l-erreur-sans-arreter-ses-pools.md) | corrigé, PR #23 |
 | [2026-11-13-le-flou-a-distance-1-perd-des-documents-trouves-a-distance-0](2026-11-13-le-flou-a-distance-1-perd-des-documents-trouves-a-distance-0.md) | corrigé, branche `4.3.5-fusion-garde-les-mots-neufs` |
+| [2026-12-24-une-recherche-attend-pendant-une-fusion](2026-12-24-une-recherche-attend-pendant-une-fusion.md) | ouvert, après la 4.6.7 |
