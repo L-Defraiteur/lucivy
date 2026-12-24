@@ -535,12 +535,12 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
     reopened.close().unwrap();
 }
 
-/// **A delta applied while a reader of the same handle reloads leaves the dictionary of the delta** (24 December
-/// 2026, the same class as a revert). `apply_sharded_delta` writes the delta's files and `meta.json`; a reader of the
-/// same shard that read the meta of before and opens its dictionary afterwards must not put the older one back. The
-/// door `Index::load_metas#before_dictionary` holds the reader after its read while the delta is applied.
+/// **A delta applied while a reader of the same handle reloads ends with the dictionary of the delta** (24 December
+/// 2026, the same class as a revert). It guards the final state only, and cannot be red: without the meta lock the
+/// writer made again after the delta opens the dictionary from the disk, and the reader let go then finds a writer
+/// and leaves it alone. The window the lock closes is seen by the next witness.
 #[test]
-fn a_delta_applied_while_a_reader_of_the_same_handle_reloads_leaves_the_dictionary_of_the_delta() {
+fn a_delta_applied_while_a_reader_of_the_same_handle_reloads_ends_with_the_dictionary_of_the_delta() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
 
@@ -606,5 +606,99 @@ fn a_delta_applied_while_a_reader_of_the_same_handle_reloads_leaves_the_dictiona
     eprintln!("the word of the delta: {found:?}");
     assert!(held.same_parts(&on_disk) && held.next_ids() == on_disk.next_ids, "the shard holds the dictionary of the delta");
     assert_eq!(found, vec![2], "and finds the word of the delta");
+    dst.close().unwrap();
+}
+
+/// Two copies of a one-shard index, and the delta that brings the second one to the first one plus `word` (node 2);
+/// the copy opened with `config`. Returns the copy's handle, its directory, the delta.
+fn a_copy_and_its_delta(scratch: &std::path::Path, config: &SchemaConfig, word: &str) -> (ShardedHandle, String, Vec<u8>) {
+    let src_dir = scratch.join("src").to_str().unwrap().to_string();
+    let dst_dir = scratch.join("dst").to_str().unwrap().to_string();
+    let src = ShardedHandle::create(&src_dir, config).unwrap();
+    src.add_document_json(1, &serde_json::json!({ "content": "a weathervane on the barn" })).unwrap();
+    src.commit().unwrap();
+    src.close().unwrap();
+    drop(src);
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            let t = to.join(e.file_name());
+            if p.is_dir() { copy_tree(&p, &t); }
+            else if !e.file_name().to_string_lossy().ends_with(".lock") { std::fs::copy(&p, &t).unwrap(); }
+        }
+    }
+    copy_tree(Path::new(&src_dir), Path::new(&dst_dir));
+    let client_versions = lucistore::delta_sharded::compute_shard_versions(Path::new(&dst_dir), 1).unwrap();
+    let src = ShardedHandle::open(&src_dir).unwrap();
+    src.add_document_json(2, &serde_json::json!({ "content": format!("{word} in the delta") })).unwrap();
+    src.commit().unwrap();
+    src.shard(0).unwrap().index.dictionary_fold().wait_settled();
+    let blob = src.export_sharded_delta(&src_dir, &client_versions).unwrap();
+    src.close().unwrap();
+    drop(src);
+    (ShardedHandle::open(&dst_dir).unwrap(), dst_dir, blob)
+}
+
+/// **No dictionary older than a delta is held once the delta is applied, even for a moment** (24 December 2026). A
+/// shard whose writer is not born yet (`lazy_writer`): a reader of the same shard read the meta of before and is held
+/// at `Index::load_metas#before_dictionary` while the delta is applied. Without the meta lock, the delta wrote its
+/// files meanwhile, the reader let go put the older dictionary back, and it stayed until the next reload — the reload
+/// `apply_sharded_delta` makes, held here at the same door. With it, the delta waits for the reader, and that reload
+/// finds the delta's dictionary already in place.
+#[test]
+fn no_dictionary_older_than_a_delta_is_held_once_the_delta_is_applied() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-before-the-delta";
+    const APPLY_THREAD: &str = "delta-applier";
+    let _scenario = fail::FailScenario::setup();
+    let scratch = common::scratch("delta-window");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "lazy_writer": true })).unwrap();
+    let (dst, dst_dir, blob) = a_copy_and_its_delta(scratch.path(), &config, "pellucidarn");
+    let shard = dst.shard(0).unwrap();
+
+    // One door, two holds: the reader at its first pass, then the applier's own reload at its first pass.
+    let (reader_reached_tx, reader_reached) = mpsc::channel::<()>();
+    let (reader_release, reader_release_rx) = mpsc::channel::<()>();
+    let (apply_reached_tx, apply_reached) = mpsc::channel::<()>();
+    let (apply_release, apply_release_rx) = mpsc::channel::<()>();
+    let holds = Mutex::new((reader_reached_tx, reader_release_rx, apply_reached_tx, apply_release_rx));
+    let (reader_once, apply_once) = (AtomicBool::new(false), AtomicBool::new(false));
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        let name = std::thread::current().name().map(str::to_string);
+        if name.as_deref() == Some(READER_THREAD) && !reader_once.swap(true, Ordering::SeqCst) {
+            let h = holds.lock().unwrap();
+            h.0.send(()).unwrap();
+            if h.1.recv_timeout(std::time::Duration::from_secs(30)).is_err() { eprintln!("reader door let go: {}", wait_graph()); }
+        } else if name.as_deref() == Some(APPLY_THREAD) && !apply_once.swap(true, Ordering::SeqCst) {
+            let h = holds.lock().unwrap();
+            h.2.send(()).unwrap();
+            if h.3.recv_timeout(std::time::Duration::from_secs(30)).is_err() { eprintln!("applier door let go: {}", wait_graph()); }
+        }
+    }).unwrap();
+    let held_in_the_window = std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reader_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
+        let apply = std::thread::Builder::new().name(APPLY_THREAD.to_string()).spawn_scoped(s, || dst.apply_sharded_delta(&dst_dir, &blob)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        reader_release.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        apply_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the applier's reload reached the door");
+        // The window: the delta applied, its reload not made yet.
+        let held = shard.index.sfx_dictionary().map(|d| d.meta().clone());
+        apply_release.send(()).unwrap();
+        apply.join().unwrap().unwrap();
+        held
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+    let bytes = std::fs::read(Path::new(&dst_dir).join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    eprintln!("the delta's meta.json names {on_disk:?}; in the window the shard held {held_in_the_window:?}");
+    let held = held_in_the_window.expect("a dictionary");
+    assert!(held.generations == on_disk.generations && held.pending_segments == on_disk.pending_segments,
+        "no dictionary older than the delta is held once the delta is applied");
     dst.close().unwrap();
 }
