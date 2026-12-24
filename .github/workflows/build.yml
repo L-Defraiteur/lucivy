@@ -19,6 +19,13 @@ name: build
 on:
   pull_request:
     branches: [main]
+    # Texts only build nothing (24 December 2026): `*.md` and `docs/`, but the texts the code reads (the docs a
+    # lucivy-core test includes, see `.github/scripts/only-texts.sh`) and the declared readmes still build.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '!docs/13-09-2026/**'
+      - '!docs/19-mars-2026/11-plan-observabilite-avancee-luciole.md'
   workflow_call:
   workflow_dispatch:
 

@@ -18,7 +18,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # **Texts only run nothing** (24 December 2026, Lucie: "the md must no longer change anything"). This job says whether
+  # the push or the pull request changes texts only (`.github/scripts/only-texts.sh`: `*.md` and `docs/`, except a text
+  # the code reads); every other job is skipped then, and a skipped job counts as passed for the branch protection. The
+  # matrix job `test` is skipped step by step instead: skipped as a whole, it would report one check under its unexpanded
+  # name, and the three required ones would wait forever. In doubt (a tag, a first push, a base not found) it says code;
+  # if this job itself fails, nothing is skipped (`!cancelled()`): a failed `changes` never lets the checks pass unrun.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      texts_only: ${{ steps.which.outputs.texts_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Whether the change is texts only
+        id: which
+        env:
+          ONLY_TEXTS_REF: ${{ github.ref }}
+          ONLY_TEXTS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ONLY_TEXTS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: echo "texts_only=$(bash .github/scripts/only-texts.sh)" >> "$GITHUB_OUTPUT"
   test:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -35,13 +59,17 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
 
       - name: Install stable Rust
+        if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
 
       - name: Build
+        if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
         run: |
           if [ -z "${{ matrix.features.flags }}" ]; then
             cargo build --lib --no-default-features
@@ -50,6 +78,7 @@ jobs:
           fi
 
       - name: Run lib tests
+        if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
         run: |
           if [ -z "${{ matrix.features.flags }}" ]; then
             cargo test --lib --no-default-features
@@ -58,6 +87,8 @@ jobs:
           fi
 
   clippy:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: clippy
     steps:
@@ -78,6 +109,8 @@ jobs:
   # federated search, the blob store… — and the C++ binding's Rust tests.
   # Until 4.1 only the release ran it, at the tag.
   core:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: lucivy-core and lucivy-cpp
     steps:
@@ -126,6 +159,8 @@ jobs:
   # grep. No timing is asserted — shared runners cannot measure that — only
   # the answers.
   ground-truth:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: ground-truth
     steps:
@@ -149,6 +184,8 @@ jobs:
   # SemVer range). The computed tag goes through `npm publish --dry-run`, for a version below the published `latest`
   # and one above; a registry that does not answer stops it; the Latest choice is checked on both.
   release-channel:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     name: release channel
     runs-on: ubuntu-latest
     steps:
@@ -179,6 +216,37 @@ jobs:
           tags=$'v4.6.3\nv4.7.0\nv4.7.1'
           [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
           [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
+      - name: Texts only run nothing; texts with code, a text the code reads, a deleted readme, a tag or a first push run everything
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/.github/scripts/only-texts.sh"
+          repo=$(mktemp -d)
+          g() { git -C "$repo" -c user.email=ci@example.invalid -c user.name=ci "$@"; }
+          mkdir -p "$repo/orchard/src" "$repo/orchard/tests" "$repo/docs/notes"
+          printf '[package]\nname = "orchard"\nreadme = "README.md"\n' > "$repo/orchard/Cargo.toml"
+          echo "# Orchard" > "$repo/orchard/README.md"
+          echo "pub fn pears() {}" > "$repo/orchard/src/lib.rs"
+          printf 'const T: &str = include_str!("../../docs/notes/pears.md");\n' > "$repo/orchard/tests/read.rs"
+          echo "pears" > "$repo/docs/notes/pears.md"; echo "apples" > "$repo/docs/notes/apples.md"; echo "# top" > "$repo/GUIDE.md"
+          g init -q; g add -A; g commit -q -m base; base=$(g rev-parse HEAD)
+          check() { # <expected> <label> <files to touch...>
+            local want=$1 label=$2; shift 2
+            g checkout -q --detach "$base"
+            for f in "$@"; do echo "change $label" >> "$repo/$f"; done
+            g commit -q -am "$label"
+            local got; got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null)
+            [ "$got" = "$want" ] || { echo "$label: expected $want, got $got"; exit 1; }
+            echo "$label: $got"
+          }
+          check true  "texts only" docs/notes/apples.md GUIDE.md
+          check false "texts and code" docs/notes/apples.md orchard/src/lib.rs
+          check false "a doc the code reads" docs/notes/pears.md
+          check true  "a readme a crate declares, rewritten" orchard/README.md
+          g checkout -q --detach "$base"; g rm -q orchard/README.md; g commit -q -m "drop the readme"
+          got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a readme a crate declares, deleted: $got"
+          got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=0000000000000000000000000000000000000000 ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "first push of a branch: $got"
+          got=$(cd "$repo" && ONLY_TEXTS_REF=refs/tags/v9.9.1 ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a tag: $got"
+          got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=deadbeef ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a base not in the history: $got"
       - name: The release's text is the annotated tag's message, a lightweight tag or a blank message stops it
         run: |
           set -euo pipefail
@@ -230,6 +298,8 @@ jobs:
   # lacks a function 4.6.5 calls; and every published lucivy-core already took the newest engine of the 4.x line.
   # Each crate pins its siblings exactly (`=`), and the crates are packaged and built together as crates.io sees them.
   crates-as-installed:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     name: crates as installed
     runs-on: ubuntu-latest
     steps:
@@ -257,6 +327,8 @@ jobs:
         run: cargo package -p luciole -p lucistore -p ld-lucivy -p lucivy-core -p sparse-vector
 
   thread-spawn-audit:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: thread-spawn-audit
 
@@ -285,6 +357,8 @@ jobs:
 
   # The binding's own test suite (pytest), on the wheel built in place.
   lucivy-python:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: lucivy-python
 
@@ -319,6 +393,8 @@ jobs:
 
   # Every Node test file, on the addon built in place.
   lucivy-nodejs:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: lucivy-nodejs
 
@@ -354,6 +430,8 @@ jobs:
           node tests/smoke_warnings.mjs "$PWD/lucivy.node"
 
   lucivy-cpp:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
     runs-on: ubuntu-latest
     name: lucivy-cpp
 
