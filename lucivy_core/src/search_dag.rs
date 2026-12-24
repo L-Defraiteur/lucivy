@@ -524,10 +524,12 @@ impl Node for SearchShardNode {
             "search_shard",
         ).map_err(|e| format!("shard_{} request: {e}", self.shard_id))?;
 
-        let hits = result.map_err(|e| format!("shard_{}: {e}", self.shard_id))?;
+        // The view the shard searched goes with every hit: its addresses mean
+        // something in it only.
+        let (view, hits) = result.map_err(|e| format!("shard_{}: {e}", self.shard_id))?;
         let results: Vec<ShardedSearchResult> = hits.into_iter()
             .map(|(score, addr)| ShardedSearchResult {
-                score, shard_id: self.shard_id, doc_address: addr,
+                score, shard_id: self.shard_id, doc_address: addr, view: Some(view.clone()),
             })
             .collect();
 
@@ -574,7 +576,7 @@ impl Node for MergeResultsNode {
                 if let Some(hits) = value.take::<Vec<ShardedSearchResult>>() {
                     for r in hits {
                         heap.push(ScoredEntry {
-                            score: r.score, shard_id: r.shard_id, doc_address: r.doc_address,
+                            score: r.score, shard_id: r.shard_id, doc_address: r.doc_address, view: r.view,
                         });
                         if heap.len() > self.top_k { heap.pop(); }
                     }
@@ -588,7 +590,7 @@ impl Node for MergeResultsNode {
             .into_sorted_vec()
             .into_iter()
             .map(|e| ShardedSearchResult {
-                score: e.score, shard_id: e.shard_id, doc_address: e.doc_address,
+                score: e.score, shard_id: e.shard_id, doc_address: e.doc_address, view: e.view,
             })
             .collect();
 

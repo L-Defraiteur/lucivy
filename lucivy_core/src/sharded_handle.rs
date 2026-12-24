@@ -821,13 +821,17 @@ pub(crate) fn filtered_segment_reader(
 ///
 /// If `filter` is provided, injects an AliveBitSet pre-filter per segment
 /// so that only docs with matching _node_id are visited by the scorer.
+///
+/// Returns the view it searched with the hits: a `DocAddress` is a segment
+/// number in that view's list, and is read in it only (ticket of 24 December
+/// 2026, `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`).
 fn execute_weight_on_shard(
     handle: &LucivyHandle,
     shard_id: usize,
     weight: &dyn Weight,
     top_k: usize,
     filter: Option<Arc<HashSet<u64>>>,
-) -> Result<Vec<(f32, DocAddress)>, String> {
+) -> Result<(ld_lucivy::Searcher, Vec<(f32, DocAddress)>), String> {
     let t0 = std::time::Instant::now();
     let searcher = handle.reader.searcher();
     let collector = ld_lucivy::collector::TopDocs::with_limit(top_k).order_by_score();
@@ -859,9 +863,10 @@ fn execute_weight_on_shard(
         eprintln!("[search] shard_{shard_id}: collected {} segments in {:.1}ms",
             segment_readers.len(), t0.elapsed().as_secs_f64() * 1e3);
     }
-    collector
+    let hits = collector
         .merge_fruits(fruits)
-        .map_err(|e| format!("merge shard_{shard_id}: {e}"))
+        .map_err(|e| format!("merge shard_{shard_id}: {e}"))?;
+    Ok((searcher, hits))
 }
 
 // ---------------------------------------------------------------------------
@@ -874,7 +879,8 @@ pub(crate) enum ShardMsg {
         weight: Arc<dyn Weight>,
         top_k: usize,
         filter: Option<Arc<HashSet<u64>>>,
-        reply: luciole::Reply<Result<Vec<(f32, DocAddress)>, String>>,
+        /// The hits with the view they were found in.
+        reply: luciole::Reply<Result<(ld_lucivy::Searcher, Vec<(f32, DocAddress)>), String>>,
     },
     Insert {
         doc: LucivyDocument,
@@ -1451,7 +1457,8 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
                 .map(|w| *w);
 
             let result = match weight {
-                Some(w) => execute_weight_on_shard(handle, shard_id, w.as_ref(), msg.top_k, None),
+                // Encoded as bytes, the reply cannot carry the view: this actor is no longer spawned.
+                Some(w) => execute_weight_on_shard(handle, shard_id, w.as_ref(), msg.top_k, None).map(|(_, hits)| hits),
                 None => Err("search: no Weight in envelope.local".into()),
             };
 
@@ -1657,12 +1664,26 @@ fn door_before_resolving_results() {
 /// `ShardedHandle::fetch_docs`; a top-10 stays a sequential loop.
 pub const PARALLEL_FETCH_MIN_HITS: usize = 64;
 
-/// A search result from a sharded search: score, shard index, document address.
+/// A search result from a sharded search: score, shard index, document address,
+/// and the view it was found in.
+///
+/// `doc_address` is a segment number and a document number **in the list of
+/// segments of `view`**: in another view (after a commit, a merge, or another
+/// search reloaded the reader) the same number is past the list or names
+/// another segment. Read a result through [`ShardedHandle::view_of`] /
+/// [`ShardedHandle::segment_id_of`], as `node_ids_of`, `fetch_docs` and
+/// `search_with_docs` do (24 December 2026: they read it in the view of the
+/// moment, and panicked or returned another document).
 #[derive(Debug, Clone)]
 pub struct ShardedSearchResult {
     pub score: f32,
     pub shard_id: usize,
     pub doc_address: DocAddress,
+    /// The shard's `Searcher` the search ran on, shared (an `Arc`) by every
+    /// result of that shard in one search. It keeps that view's segments
+    /// open while the result lives. `None` for a result built by a caller:
+    /// it is then read in the shard's view of the moment, as before.
+    pub view: Option<ld_lucivy::Searcher>,
 }
 
 /// A search result with the document and highlights already resolved.
@@ -1680,6 +1701,8 @@ pub(crate) struct ScoredEntry {
     pub score: f32,
     pub shard_id: usize,
     pub doc_address: DocAddress,
+    /// Carried to the result, never compared.
+    pub view: Option<ld_lucivy::Searcher>,
 }
 
 impl ScoredEntry {
@@ -2336,9 +2359,9 @@ impl ShardedHandle {
         }
         let mut ids: HashSet<u64> = HashSet::with_capacity(results.len());
         for r in &results {
-            let shard = self.shard(r.shard_id).ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-            let searcher = shard.reader.searcher();
-            let seg_reader = searcher.segment_reader(r.doc_address.segment_ord);
+            // In the view of the first pass, where these addresses were found.
+            let view = self.view_of(r)?;
+            let seg_reader = Self::segment_in_view(&view, r)?;
             let column = seg_reader.fast_fields().u64(NODE_ID_FIELD)
                 .map_err(|e| format!("node_id fast field: {e}"))?;
             if let Some(id) = column.first(r.doc_address.doc_id) {
@@ -2542,7 +2565,7 @@ impl ShardedHandle {
                 .ok_or_else(|| "search DAG: no results from output node".to_string())?;
             let found = partial.len();
             for r in partial {
-                heap.push(ScoredEntry { score: r.score, shard_id: r.shard_id, doc_address: r.doc_address });
+                heap.push(ScoredEntry { score: r.score, shard_id: r.shard_id, doc_address: r.doc_address, view: r.view });
                 if heap.len() > top_k { heap.pop(); }
             }
             if verbose {
@@ -2557,7 +2580,7 @@ impl ShardedHandle {
         // weakest hits first.
         let merged: Vec<ScoredEntry> = heap.into_sorted_vec();
         Ok(merged.into_iter().map(|e| ShardedSearchResult {
-            score: e.score, shard_id: e.shard_id, doc_address: e.doc_address,
+            score: e.score, shard_id: e.shard_id, doc_address: e.doc_address, view: e.view,
         }).collect())
     }
 
@@ -2911,6 +2934,53 @@ impl ShardedHandle {
         )
     }
 
+    /// The view a result was found in: its shard's `Searcher` at the time of
+    /// the search. Every read of a result goes through it — a `DocAddress` is
+    /// a segment number in that view's list, meaningless in another. A result
+    /// without a view (built by a caller) is read in the shard's view of the
+    /// moment, as before 24 December 2026.
+    pub fn view_of(&self, result: &ShardedSearchResult) -> Result<ld_lucivy::Searcher, String> {
+        if let Some(view) = &result.view {
+            return Ok(view.clone());
+        }
+        let shard = self
+            .shards
+            .get(result.shard_id)
+            .ok_or_else(|| format!("shard {} not found", result.shard_id))?;
+        Ok(shard.reader.searcher())
+    }
+
+    /// The segment of a result in `view`, checked: an address outside the
+    /// view is an error naming it, never a panic nor another segment's
+    /// document.
+    fn segment_in_view<'v>(
+        view: &'v ld_lucivy::Searcher,
+        result: &ShardedSearchResult,
+    ) -> Result<&'v ld_lucivy::SegmentReader, String> {
+        let addr = result.doc_address;
+        let segments = view.segment_readers();
+        let seg = segments.get(addr.segment_ord as usize).ok_or_else(|| {
+            format!(
+                "shard {}: result {addr:?} names segment {} of a view of {} segments (a result read outside the view it was found in)",
+                result.shard_id, addr.segment_ord, segments.len()
+            )
+        })?;
+        if addr.doc_id >= seg.max_doc() {
+            return Err(format!(
+                "shard {}: result {addr:?} names document {} of a segment of {} documents (a result read outside the view it was found in)",
+                result.shard_id, addr.doc_id, seg.max_doc()
+            ));
+        }
+        Ok(seg)
+    }
+
+    /// The id of the segment a result was found in, read in its view: the
+    /// key of its highlights in a `HighlightSink`.
+    pub fn segment_id_of(&self, result: &ShardedSearchResult) -> Result<ld_lucivy::index::SegmentId, String> {
+        let view = self.view_of(result)?;
+        Ok(Self::segment_in_view(&view, result)?.segment_id())
+    }
+
     /// The `_node_id` of each result, read from the fast field — no document
     /// fetch. What a host needs to join hits with its own records.
     pub fn node_ids_of(&self, results: &[ShardedSearchResult]) -> Result<Vec<u64>, String> {
@@ -2918,12 +2988,8 @@ impl ShardedHandle {
         results
             .iter()
             .map(|r| {
-                let shard = self
-                    .shards
-                    .get(r.shard_id)
-                    .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-                let searcher = shard.reader.searcher();
-                let seg = searcher.segment_reader(r.doc_address.segment_ord);
+                let view = self.view_of(r)?;
+                let seg = Self::segment_in_view(&view, r)?;
                 let column = seg
                     .fast_fields()
                     .u64(NODE_ID_FIELD)
@@ -2952,32 +3018,33 @@ impl ShardedHandle {
         results: &[ShardedSearchResult],
     ) -> Result<Vec<ld_lucivy::LucivyDocument>, String> {
         door_before_resolving_results();
-        let searchers: Vec<_> = self.shards.iter().map(|s| s.reader.searcher()).collect();
-        let fetch_one = |r: &ShardedSearchResult| -> Result<ld_lucivy::LucivyDocument, String> {
-            let searcher = searchers
-                .get(r.shard_id)
-                .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-            searcher.doc(r.doc_address).map_err(|e| format!("get doc: {e}"))
-        };
+        // Each result in its own view (`view_of`), its address checked there.
+        let views: Vec<ld_lucivy::Searcher> = results.iter()
+            .map(|r| {
+                let view = self.view_of(r)?;
+                Self::segment_in_view(&view, r)?;
+                Ok(view)
+            })
+            .collect::<Result<_, String>>()?;
         if results.len() < PARALLEL_FETCH_MIN_HITS {
-            return results.iter().map(fetch_one).collect();
+            return results.iter().zip(&views)
+                .map(|(r, view)| view.doc(r.doc_address).map_err(|e| format!("get doc: {e}")))
+                .collect();
         }
 
-        // Group the positions by (shard, segment): one task each, one store
-        // reader each, documents read in address order inside a group.
-        let mut groups: std::collections::BTreeMap<(usize, u32), Vec<usize>> = Default::default();
+        // Group the positions by (shard, view, segment): one task each, one
+        // store reader each, documents read in address order inside a group.
+        let mut groups: std::collections::BTreeMap<(usize, u64, u32), Vec<usize>> = Default::default();
         for (i, r) in results.iter().enumerate() {
-            groups.entry((r.shard_id, r.doc_address.segment_ord)).or_default().push(i);
+            let generation = views[i].generation().generation_id();
+            groups.entry((r.shard_id, generation, r.doc_address.segment_ord)).or_default().push(i);
         }
         type Fetched = Vec<(usize, ld_lucivy::LucivyDocument)>;
-        let names: Vec<String> = groups.keys().map(|(s, g)| format!("fetch_{s}_{g}")).collect();
+        let names: Vec<String> = groups.keys().map(|(s, v, g)| format!("fetch_{s}_{v}_{g}")).collect();
         let mut tasks: Vec<(&str, Box<dyn FnOnce() -> Result<luciole::port::PortValue, String> + Send + 'static>)> =
             Vec::with_capacity(groups.len());
-        for (name, ((shard_id, _), idx)) in names.iter().zip(groups) {
-            let searcher = searchers
-                .get(shard_id)
-                .ok_or_else(|| format!("shard {shard_id} not found"))?
-                .clone();
+        for (name, (_, idx)) in names.iter().zip(groups) {
+            let searcher = views[idx[0]].clone();
             let mut jobs: Vec<(usize, DocAddress)> = idx.iter().map(|&i| (i, results[i].doc_address)).collect();
             jobs.sort_by_key(|(_, a)| a.doc_id);
             tasks.push((name.as_str(), Box::new(move || {
@@ -3022,11 +3089,7 @@ impl ShardedHandle {
 
         let docs = self.fetch_docs(&results)?;
         results.iter().zip(docs).map(|(r, doc)| {
-            let shard = self.shard(r.shard_id)
-                .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-            let searcher = shard.reader.searcher();
-            let seg_reader = searcher.segment_reader(r.doc_address.segment_ord);
-            let highlights = sink.get(seg_reader.segment_id(), r.doc_address.doc_id)
+            let highlights = sink.get(self.segment_id_of(r)?, r.doc_address.doc_id)
                 .unwrap_or_default();
 
             Ok(SearchHit {

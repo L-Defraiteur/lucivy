@@ -1576,13 +1576,11 @@ fn collect_sharded_results(
     let mut json_results = Vec::with_capacity(results.len());
 
     for (i, r) in results.iter().enumerate() {
-        let shard = handle.shard(r.shard_id)
-            .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-        let searcher = shard.reader.searcher();
+        // Read in the view the search ran on: a segment number means something there only.
+        let seg_id = handle.segment_id_of(r)?;
         let doc_id = ids[i];
 
         let highlights = highlight_sink.and_then(|sink| {
-            let seg_id = searcher.segment_reader(r.doc_address.segment_ord).segment_id();
             let by_field = sink.get(seg_id, r.doc_address.doc_id)?;
             let map: HashMap<String, Vec<[u32; 2]>> = by_field.into_iter()
                 .map(|(name, offsets)| {
