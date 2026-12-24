@@ -28,7 +28,9 @@
     "js/lucivy.js",
     "js/lucivy-worker.js",
     "js/lucivy.d.ts",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "main": "js/lucivy.js",
   "types": "js/lucivy.d.ts",

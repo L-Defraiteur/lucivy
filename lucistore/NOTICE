@@ -1,0 +1,12 @@
+lucistore
+Copyright 2025-2026 Luciform Research
+
+This crate is licensed under the Apache License, Version 2.0 (see LICENSE),
+from version 4.8.0 on. Versions published before 4.8.0 remain under the
+MIT license they were published with.
+
+It is original work: it contains no code taken from other projects.
+
+This crate is a member of the lucivy workspace; see the NOTICE of the
+lucivy repository (https://github.com/L-Defraiteur/lucivy) for the code
+its other crates take from other projects.

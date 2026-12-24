@@ -168,6 +168,7 @@ jobs:
             key=$(basename "$dir")
             cp "prebuilt/lucivy.$key.node" "$dir/"
             cp ../../LICENSE "$dir/"
+            cp ../../NOTICE "$dir/"
             (cd "$dir" && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
             echo "$key -> $(node -p "require('./$dir/package.json').version")"
           done

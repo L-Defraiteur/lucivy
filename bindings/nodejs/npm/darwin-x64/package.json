@@ -4,7 +4,9 @@
   "description": "lucivy prebuilt addon for darwin-x64 \u2014 installed automatically by the lucivy package",
   "main": "lucivy.darwin-x64.node",
   "files": [
-    "lucivy.darwin-x64.node"
+    "lucivy.darwin-x64.node",
+    "LICENSE",
+    "NOTICE"
   ],
   "license": "Apache-2.0 AND MIT",
   "author": "Luciform Research",

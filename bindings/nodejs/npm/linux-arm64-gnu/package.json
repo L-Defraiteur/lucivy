@@ -4,7 +4,9 @@
   "description": "lucivy prebuilt addon for linux-arm64-gnu \u2014 installed automatically by the lucivy package",
   "main": "lucivy.linux-arm64-gnu.node",
   "files": [
-    "lucivy.linux-arm64-gnu.node"
+    "lucivy.linux-arm64-gnu.node",
+    "LICENSE",
+    "NOTICE"
   ],
   "license": "Apache-2.0 AND MIT",
   "author": "Luciform Research",

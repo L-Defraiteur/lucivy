@@ -29,7 +29,9 @@
   "files": [
     "index.js",
     "index.d.ts",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "devDependencies": {
     "@napi-rs/cli": "^2.18.4"

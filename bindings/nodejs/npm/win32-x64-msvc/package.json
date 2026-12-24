@@ -4,7 +4,9 @@
   "description": "lucivy prebuilt addon for win32-x64-msvc \u2014 installed automatically by the lucivy package",
   "main": "lucivy.win32-x64-msvc.node",
   "files": [
-    "lucivy.win32-x64-msvc.node"
+    "lucivy.win32-x64-msvc.node",
+    "LICENSE",
+    "NOTICE"
   ],
   "license": "Apache-2.0 AND MIT",
   "author": "Luciform Research",
