@@ -1258,3 +1258,53 @@ fn test_failpoints_a_generation_number_used_again_never_serves_the_former_bytes(
     assert_eq!((found_here, found_reopened), (1, 1), "the new word is found, on the same index and after a reopen");
     Ok(())
 }
+
+/// **The drop of a writer never waits without a bound, and a word its late worker mints is refused, never lost in
+/// silence** (24 December 2026). The drop waits for its workers to stop, for `IndexWriterOptions::drop_wait` at most
+/// (200 ms here): a worker held at `indexer::before_documents` past it, the drop returns at the bound and says so. The
+/// worker, released once the next writer is made, mints its word in that writer's dictionary; the next writer writes
+/// the same word, meets it as minted already, and its commit must fail naming the segment, or find the word — never
+/// commit it lost.
+#[test]
+fn test_failpoints_the_drop_of_a_writer_waits_at_most_its_bound_and_a_late_word_is_never_lost_in_silence() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let options = || ld_lucivy::indexer::IndexWriterOptions::builder()
+        .num_worker_threads(1).memory_budget_per_thread(20_000_000).drop_wait(std::time::Duration::from_millis(200)).build();
+    let mut first: IndexWriter = index.writer_with_options(options())?;
+    first.add_document(doc!(text => "a lane past the orchard"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+
+    let (reached, release) = hold_at("indexer::before_documents", None);
+    first.add_document(doc!(text => "hollowquince left unsaid"))?;
+    reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker reached its door");
+    let t = std::time::Instant::now();
+    drop(first);
+    let waited = t.elapsed();
+    eprintln!("the drop returned after {waited:?}, its worker held");
+    assert!(waited < std::time::Duration::from_secs(3), "the drop returns at its bound, not when the worker stops: {waited:?}");
+
+    let mut second: IndexWriter = index.writer_with_options(options())?;
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fail::remove("indexer::before_documents");
+    second.add_document(doc!(text => "hollowquince written again"))?;
+    let committed = second.commit();
+    eprintln!("the commit of the next writer: {:?}", committed.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(second);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "hollowquince".to_string()), &Count)?;
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(committed.is_err() || found == 1, "the word is found, or the commit failed saying so: never committed lost");
+    Ok(())
+}
