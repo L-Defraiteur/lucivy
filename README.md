@@ -45,6 +45,10 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
   missing dictionary file. Rebuild that index from your documents (or restore a copy taken before the damage); nothing
   else has to change. Indexes that are whole open as they are: the form of the index does not change, and 4.7.2 still
   opens what 4.7.3 writes.
+- **An index that opens may still have lost words before this version.** In the main loss, the `meta.json` a commit
+  wrote no longer named the texts it lost: no file is missing, the index opens without an error, and those words stay
+  unfindable. `check_dictionary()` (Rust `ShardedHandle`, Python) or `checkDictionary()` (Node.js) counts them,
+  read only; if it finds any, rebuild the index from its documents.
 - **Two new settings, both with a default that needs no change**:
   - `IndexWriterOptions::drop_wait` (builder, default 5 s): when an `IndexWriter` is dropped, how long it waits for
     its workers and its dictionary fold before letting go (it says so in the log past it);
