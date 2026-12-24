@@ -310,6 +310,13 @@ impl<D: Document> IndexWriter<D> {
 
         let delete_queue = DeleteQueue::default();
 
+        // **A new writer starts from the disk** (24 December 2026, review of `8d635a9`): the fold of a former writer
+        // ends, then the dictionary is opened afresh from `meta.json`. Kept, the former state misled the new writer:
+        // a word a dropped writer minted came back as minted already and nobody wrote its text; a handle behind the
+        // disk gave again the ids another writer had given.
+        index.dictionary_fold().wait_idle();
+        index.reload_sfx_dictionary()?;
+
         let current_opstamp = index.load_metas()?.opstamp;
 
         let stamper = Stamper::new(current_opstamp);

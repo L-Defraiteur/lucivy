@@ -125,6 +125,14 @@ impl DictionaryFold {
         }
     }
 
+    /// Block while a fold runs, and leave the "changed" flag to the searches.
+    pub fn wait_idle(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            inner = self.done.wait(inner).unwrap();
+        }
+    }
+
     /// Block while a fold runs; returns whether the live dictionary changed
     /// since the last time this returned true (the flag is consumed).
     pub fn wait(&self) -> bool {
