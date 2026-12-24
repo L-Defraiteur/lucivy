@@ -345,6 +345,31 @@ fn signal_at(name: &'static str) -> std::sync::mpsc::Receiver<()> {
     rx
 }
 
+/// Ids the live segments of every shard cite in their `.gmap`s and no part of the shard's dictionary holds a text
+/// for: words lost, the chunks included, which a `contains` through the whole forms does not see.
+fn lost_ids(index: &ShardedHandle) -> usize {
+    use ld_lucivy::suffix_fst::gmap::GmapReader;
+    let mut lost = 0;
+    for i in 0..index.num_shards() {
+        let shard = index.shard(i).unwrap();
+        shard.reader.reload().unwrap();
+        let Some(dictionary) = shard.index.sfx_dictionary() else { continue };
+        for segment in shard.reader.searcher().segment_readers() {
+            for field in segment.sfx_fields().collect::<Vec<_>>() {
+                let Some(file) = segment.sfx_index_file("gmap", field) else { continue };
+                let bytes = file.read_bytes().unwrap();
+                let texts = dictionary.field(field.field_id()).and_then(|f| f.termtexts_reader());
+                for id in GmapReader::open(bytes.as_slice()).unwrap().iter() {
+                    if !texts.as_ref().is_some_and(|t| t.text(id).is_some()) {
+                        lost += 1;
+                    }
+                }
+            }
+        }
+    }
+    lost
+}
+
 fn contains_nodes(index: &ShardedHandle, word: &str) -> Vec<u64> {
     let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": word })).unwrap();
     let mut n = index.node_ids_of(&index.search(&q, 100, None).unwrap()).unwrap();
@@ -407,6 +432,9 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
     eprintln!("the word of the commit: {here:?} on the same handle, {after:?} after a reopen");
     assert_eq!(here, vec![2], "found on the same handle");
     assert_eq!(after, vec![2], "and after a reopen: not lost on disk");
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_chunks}");
+    assert_eq!(lost_chunks, 0, "no id, a chunk included, cited without a text");
     reopened.close().unwrap();
 }
 
@@ -461,6 +489,9 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
     eprintln!("the words of the two pairs: {here:?} on the same handle, {after:?} after a reopen");
     assert_eq!(here, (vec![1], vec![2]), "found on the same handle");
     assert_eq!(after, (vec![1], vec![2]), "and after a reopen: not lost on disk");
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_chunks}");
+    assert_eq!(lost_chunks, 0, "no id, a chunk included, cited without a text");
     reopened.close().unwrap();
 }
 
@@ -538,10 +569,12 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
     index.close().unwrap();
     let reopened = ShardedHandle::open(&path).unwrap();
     let lost: Vec<u64> = (0..total).filter(|&n| contains_nodes(&reopened, &word(n)) != vec![n]).collect();
-    eprintln!("{} commits, {} searches in {secs} s; {total} words written, {} not found after a reopen{}",
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("{} commits, {} searches in {secs} s; {total} words written, {} not found after a reopen{}; {lost_chunks} id(s) cited without a text",
         commits.load(Ordering::SeqCst), searches.load(Ordering::SeqCst), lost.len(),
         if lost.is_empty() { String::new() } else { format!(", e.g. {:?}", &lost[..lost.len().min(5)]) });
     assert!(lost.is_empty(), "every word written is found after a reopen");
+    assert_eq!(lost_chunks, 0, "and no id, a chunk included, is cited without a text");
     reopened.close().unwrap();
 }
 
