@@ -35,6 +35,14 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.6.8
+
+- **A search's results are read in the view they were found in.** If a commit, a merge or another search reloaded
+  the index between a search and the reading of its results, the read could fail, or silently return another
+  document. Results now keep their view; nothing to change in an index, and the form does not change.
+- **Visible change for Rust code that builds a `ShardedSearchResult` by hand**: add `view: None`. Results kept for
+  a long time keep the files of their view open until they are dropped (see the CHANGELOG).
+
 ### What's new in 4.6.7
 
 - **Words of the shared dictionary are no longer lost** when commits, searches, merges or reloads cross on the same

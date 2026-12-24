@@ -1,3 +1,28 @@
+Lucivy 4.6.8 — 25 December 2026
+===============================
+
+- **Visible change: `ShardedSearchResult` has a new public field, `view`.** A search's results now keep the view of
+  the index they were found in, and everything that reads them reads in that view. Code that builds a
+  `ShardedSearchResult` by hand adds `view: None`, which keeps the former behaviour (the view of the moment). New:
+  `ShardedHandle::view_of` and `ShardedHandle::segment_id_of`. **What it costs**: a result weighs 32 bytes instead of
+  24, and while results live, the segment files of their view stay open even if a merge has deleted them since
+  (measured: 117 files, 2.58 MB, for 10 results kept across a merge of 9 segments into 1; none once the results are
+  dropped). Code that keeps results for a long time keeps those files until then. The Python, Node.js, C++ and
+  browser bindings turn results into plain values within the call and keep no view.
+- **Fix: a search's results were read in another view than their own.** `node_ids_of`, `fetch_docs`,
+  `search_with_docs` and the repair pass of the highlights read each result's segment by its number in the view of
+  the moment. A commit, a merge or another search that reloaded the reader between the search and the read changed
+  the segments: the read panicked (a segment number out of range), or, worse, **silently returned the document of
+  another segment**. Each case has its witness, forced by a door (`ShardedHandle::before_resolving_results`) or by
+  a merge between the two calls: red on 4.6.7 in the ten cases, green now. `Searcher::doc` now returns an error for
+  a segment number out of range instead of panicking. The defect is older than 4.6.7.
+- **The load witness of the dictionary says which thread panicked**, with its message, instead of aborting as if it
+  were frozen; it calls a thread frozen only past 120 s, well beyond `LUCIVY_DICT_WAIT_MS`.
+- **Known, not new**: twelve benches of the engine no longer compile (`cargo check --all-targets`); the CI does not
+  build them; ticket `docs/tickets/2026-12-24-douze-benches-ne-compilent-plus.md`.
+- **The form of an index does not change**: an index written by 4.6.7 opens as it is, and 4.6.7 opens what 4.6.8
+  writes.
+
 Lucivy 4.6.7 — 24 December 2026
 ===============================
 
