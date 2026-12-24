@@ -22,7 +22,7 @@ fn bounded_release(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>) {
 fn allow_stacks() {
     #[cfg(target_os = "linux")]
     {
-        extern "C" { fn prctl(option: i32, ...) -> i32; }
+        unsafe extern "C" { fn prctl(option: i32, ...) -> i32; }
         // PR_SET_PTRACER, PR_SET_PTRACER_ANY: a stack can be taken by `eu-stack -p` from another session.
         unsafe { prctl(0x5961_6d61, u64::MAX as std::ffi::c_ulong); }
     }
