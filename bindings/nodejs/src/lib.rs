@@ -1,7 +1,7 @@
 //! lucivy — Node.js bindings for ld-lucivy BM25 full-text search.
 //!
 //! Unified on ShardedHandle (even single-shard uses ShardedHandle with shards=1).
-//! Distributed under the MIT License.
+//! Distributed under the Apache License 2.0 (see LICENSE and NOTICE).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

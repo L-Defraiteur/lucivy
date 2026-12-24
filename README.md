@@ -9,7 +9,7 @@
 [![npm wasm](https://img.shields.io/npm/v/lucivy-wasm?label=npm%20wasm&color=cb3837)](https://www.npmjs.com/package/lucivy-wasm)
 [![crates.io](https://img.shields.io/crates/v/lucivy-core?label=crates.io&color=e6522c)](https://crates.io/crates/lucivy-core)
 [![CI](https://github.com/L-Defraiteur/lucivy/actions/workflows/ci.yml/badge.svg)](https://github.com/L-Defraiteur/lucivy/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **One index answers every question, and every answer is checked.** Build the
 default index once: it answers exact substrings, matches across separators
@@ -20,7 +20,7 @@ to ask when you ask it, not at index time when you picked an analyzer.** The gro
 harness compares each answer, documents *and* byte spans, to a byte-by-byte scan
 of the files (93 983 Linux kernel files, ten query modes, zero mismatches), and
 judges Elasticsearch and tantivy by the same scan. A library: in your process,
-in your transaction, in your browser. Rust, Python, Node.js, C++, WASM. MIT.
+in your transaction, in your browser. Rust, Python, Node.js, C++, WASM. Apache 2.0.
 
 Built for code search, technical documentation, and as the BM25 side of a vector
 database.
@@ -756,9 +756,14 @@ actor runtime, the blob storage, the bindings and the browser build — was
 rewritten or built from scratch. Thank you to the tantivy team for a solid
 foundation.
 
-`sparse-vector` is original code, MIT, whose design is inspired by Qdrant's
+`sparse-vector` is original code, Apache 2.0, whose design is inspired by Qdrant's
 sparse index — see its [NOTICE](sparse_vector/NOTICE).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache License 2.0, from 4.8.0 on: see [LICENSE](LICENSE). Versions published
+before 4.8.0 stay under the MIT license they were published with.
+
+Code taken from other projects keeps its own license: Tantivy (MIT), fst (MIT),
+the Snowball stop word lists (BSD-3-Clause), macros from nom (MIT) and a
+function of the Rust standard library (MIT or Apache-2.0). See [NOTICE](NOTICE).

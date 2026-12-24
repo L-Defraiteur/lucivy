@@ -686,4 +686,4 @@ A shard's commit point is its `meta.json`: segment files are saved first, the fi
 
 ## License
 
-MIT
+Apache License 2.0 from 4.8.0, see [LICENSE](LICENSE). The library links the lucivy engine, which contains code taken from Tantivy, fst, Snowball, nom and the Rust standard library that keeps its own license (MIT, BSD-3-Clause, MIT or Apache-2.0): see [NOTICE](../../NOTICE). Versions published before 4.8.0 stay under MIT.

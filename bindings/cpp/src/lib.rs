@@ -2,7 +2,7 @@
 //!
 //! Provides a CXX bridge for creating, managing, and querying Lucivy indexes.
 //! Unified on ShardedHandle (even single-shard uses ShardedHandle with shards=1).
-//! Distributed under the MIT License.
+//! Distributed under the Apache License 2.0 (see LICENSE and NOTICE).
 //!
 //! API mirrors the Node.js and Python bindings:
 //!   create/open/open_snapshot, add/add_many/delete/update, commit/close/drop_index,

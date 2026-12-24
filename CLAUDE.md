@@ -9,7 +9,7 @@ Moteur full-text search Rust avec substring matching via Suffix FST. Trois couch
 - **luciole** : framework actor/DAG (crate séparé, WASM-safe)
 - **lucistore** : persistance partagée (BlobStore, ShardStorage, snapshot/delta, sync)
 - **sparse_vector** : index sparse (postings + WAND, `src/wand/`) sur lucistore, shardé via luciole
-  (`ShardedSparseHandle`) — crate ami, MIT, code original (design inspiré de Qdrant, aucun code
+  (`ShardedSparseHandle`) — crate ami, Apache 2.0 (depuis 4.8.0), code original (design inspiré de Qdrant, aucun code
   dérivé : audit ligne à ligne, voir `docs/24-08-2026/05-wand-comparaison.md`).
   Commit atomique depuis le 26 août au soir : temporaire + `rename` + `sync`,
   pied CRC-32, contrôle de longueur à l'ouverture,
