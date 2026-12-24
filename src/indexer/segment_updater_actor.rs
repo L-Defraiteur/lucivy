@@ -622,7 +622,10 @@ pub(crate) fn create_segment_updater_actor(
                 .get::<crate::actor::mailbox::ActorRef<crate::actor::envelope::Envelope>>()
                 .cloned();
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
+            su.shared.in_commit.store(true, std::sync::atomic::Ordering::Release);
             let result = su.handle_commit(msg.opstamp, msg.payload, self_ref);
+            su.shared.in_commit.store(false, std::sync::atomic::Ordering::Release);
+            su.shared.commit_refused.store(result.is_err(), std::sync::atomic::Ordering::Release);
             if let Some(reply) = reply {
                 match result {
                     Ok(opstamp) => reply.send(SuOpsReply { opstamp }),
@@ -773,16 +776,8 @@ pub(crate) fn create_segment_updater_actor(
         |state, _msg, _reply, _local, _ctx| {
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
             let meta = su.shared.load_meta();
-            // A commit whose meta.json failed left segments committed in RAM that the last meta written does not
-            // name: writing now would commit them behind the caller, who was told the commit failed (24 December
-            // 2026). The fold's generation waits for the next commit's meta.json.
-            let written: std::collections::HashSet<_> = meta.segments.iter().map(|m| m.id()).collect();
-            let in_ram: std::collections::HashSet<_> = su.shared.segment_manager.committed_segment_metas().iter().map(|m| m.id()).collect();
-            if written != in_ram {
-                eprintln!("[segment_updater] the folded dictionary waits for the next commit: a commit's meta.json failed");
-                su.shared.index.dictionary_fold().persisted();
-                return ActorStatus::Continue;
-            }
+            // After a failed commit, save_metas writes nothing here (`commit_refused`): the fold's generation waits
+            // for the next commit's meta.json.
             let r = su.shared.save_metas(meta.opstamp, meta.payload.clone())
                 .and_then(|()| super::dictionary_commit::delete_consumed_pairs(&su.shared))
                 .and_then(|()| garbage_collect_files(&su.shared).map(|_| ()));
