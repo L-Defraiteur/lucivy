@@ -70,7 +70,8 @@ impl Drop for WriterMark {
 impl DictionaryFold {
     /// Take the meta lock (see the field).
     pub fn lock_meta(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.meta_lock.lock().unwrap()
+        // The lock guards no data: a holder that panicked leaves nothing half done.
+        self.meta_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The first generation number to write from `from` (the meta's `next_generation`): never one already written in
