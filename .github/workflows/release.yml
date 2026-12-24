@@ -82,8 +82,13 @@ jobs:
           path: artifacts
       - name: List
         run: find artifacts -type f | sort
+      # The page is whole when it is published (24 December 2026, Lucie: the page of 4.6.6 was born empty): its text is
+      # the annotated tag's message, and a tag without one stops the release here (`.github/scripts/release-notes.sh`).
+      - name: The release's text, from the annotated tag
+        run: bash .github/scripts/release-notes.sh '${{ github.ref_name }}' "$RUNNER_TEMP/release-notes.md"
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             artifacts/wheel-*/*.whl
             artifacts/sdist/*.tar.gz

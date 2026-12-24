@@ -179,6 +179,24 @@ jobs:
           tags=$'v4.6.3\nv4.7.0\nv4.7.1'
           [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
           [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
+      - name: The release's text is the annotated tag's message, a lightweight tag or a blank message stops it
+        run: |
+          set -euo pipefail
+          S="$GITHUB_WORKSPACE/.github/scripts/release-notes.sh"
+          repo=$(mktemp -d); out=$(mktemp)
+          git -C "$repo" init -q
+          git -C "$repo" -c user.email=ci@example.invalid -c user.name=ci commit -q --allow-empty -m "a commit"
+          git -C "$repo" -c user.email=ci@example.invalid -c user.name=ci tag -a v9.9.1 -m "Orchard 9.9.1 — pears no longer fall." -m "- One line of detail."
+          git -C "$repo" tag v9.9.2
+          git -C "$repo" -c user.email=ci@example.invalid -c user.name=ci tag -a v9.9.3 --cleanup=verbatim -m "   "
+          cd "$repo"
+          RELEASE_NOTES_NO_FETCH=1 bash "$S" v9.9.1 "$out"
+          grep -q "pears no longer fall" "$out" && grep -q "One line of detail" "$out"
+          echo "annotated: the text is the tag's message"
+          if RELEASE_NOTES_NO_FETCH=1 bash "$S" v9.9.2 "$out" 2>/dev/null; then echo "a lightweight tag was let through"; exit 1; fi
+          echo "lightweight: refused"
+          if RELEASE_NOTES_NO_FETCH=1 bash "$S" v9.9.3 "$out" 2>/dev/null; then echo "a blank message was let through"; exit 1; fi
+          echo "blank message: refused"
       - name: A registry that does not answer stops the publication, only an unknown package is never published
         run: |
           set -euo pipefail

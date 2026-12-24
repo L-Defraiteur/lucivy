@@ -26,6 +26,13 @@ explicit go from the maintainer.
    `bash bindings/python/build-wheel.sh` → `bindings/python/dist/`. Install the
    wheel in a fresh venv and run a smoke test.
 6. Fast-forward `main` to the release branch; the working tree is clean.
+7. **Everything is ready before the tests, and the tests run on the very commit that is tagged** (24 December 2026):
+   the README's "What's new", the CHANGELOG, the release notes and the fixes the CI asks for (clippy included) are
+   committed first; then the full pass and its review run on that head; then that head, and no other, is tagged. No
+   commit goes between the pass and the tag, not even a `.md`: a commit after the pass is a new head, and it is
+   tested and reviewed again.
+8. Write the release notes in a file (a short summary drawn from the CHANGELOG): they become the tag's message and the
+   text of the release page.
 
 ## Credentials
 
@@ -49,8 +56,12 @@ all through trusted publishing, so no token and no one-time password:
 
 ```bash
 git push origin main <release-branch>
-git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z
+git tag -a vX.Y.Z -F <release-notes-file> && git push origin vX.Y.Z
 ```
+
+The release page is born whole: `release.yml` takes the annotated tag's message as its text
+(`.github/scripts/release-notes.sh`), and stops before attaching anything when the tag is lightweight or its message
+blank.
 
 Then verify on each registry (the PyPI JSON API, `npm view`, the crates.io
 API — it wants a `User-Agent` header) and record the versions in `CLAUDE.md`
