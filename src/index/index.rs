@@ -659,6 +659,8 @@ impl Index {
         let directory = ManagedDirectory::wrap(directory)?;
         let inventory = SegmentMetaInventory::default();
         let metas = load_metas(&directory, &inventory)?;
+        // Test door: what happens between reading `meta.json` and opening the shard dictionary it names.
+        crate::fail_point!("Index::open#before_dictionary");
         let index = Index::open_from_metas(directory, &metas, inventory);
         Ok(index)
     }
