@@ -1,7 +1,7 @@
 #!/bin/bash
 # Whether a push or a pull request changes texts only (24 December 2026, Lucie: "the md must no longer change anything,
 # no longer rerun jobs"). Prints `true` when every changed file is a text, `false` otherwise; ci.yml skips its jobs on
-# `true` (a skipped job counts as passed for the branch protection), build.yml has its own `paths-ignore`.
+# `true` (a skipped job counts as passed for the branch protection); build.yml has its own `paths` filter.
 #
 #   ONLY_TEXTS_EVENT=<github.event_name> ONLY_TEXTS_REF=<github.ref> ONLY_TEXTS_BASE=<sha> ONLY_TEXTS_HEAD=<sha> only-texts.sh
 #
@@ -37,23 +37,33 @@ changed=$(git diff --name-status "$from" "$head" 2>/dev/null) || code "the diff 
 [ -n "$changed" ] || code "an empty diff"
 
 # The texts the code reads, as the head names them: any change to one of them is code.
-# Each path is taken twice: resolved from the directory of the file that writes it (`include_str!("../README.md")` in
-# `luciole/src` is `luciole/README.md`), and with its leading `/` and `../` dropped (a `concat!` of the manifest's
-# directory, `"/../docs/…"`). A path is a `.md` anywhere, or any file under `docs/`.
-read_by_code=$(
-  git grep -o -E '"[^"]*(\.md|docs/[^"]+)"' "$head" -- '*.rs' 2>/dev/null \
-    | python3 -c '
+# Each path is taken three ways: resolved from the directory of the file that writes it (`include_str!("../README.md")`
+# in `luciole/src` is `luciole/README.md`); for a path that starts with `/` (a `concat!` of the manifest's directory),
+# from the directory of the nearest Cargo.toml; and with its leading `/` and `../` dropped (`"/../docs/…"`). A path is a
+# `.md` anywhere, or any file under `docs/`. If this list cannot be made whole, it says code: `git grep` may only
+# answer "nothing found" (1), and the reader must end well.
+literals=$(git grep -o -E '"[^"]*(\.md|docs/[^"]+)"' "$head" -- '*.rs' 2>/dev/null); rc=$?
+[ $rc -le 1 ] || code "the list of texts the code reads failed (git grep $rc)"
+manifests=$(git ls-tree -r --name-only "$head" 2>/dev/null | grep -E '(^|/)Cargo\.toml$') || code "no Cargo.toml in the head"
+read_by_code=$(MANIFESTS=$manifests python3 -c '
 import os, sys
-for line in sys.stdin:
-    _, path, lit = line.rstrip("\n").split(":", 2)
+crates = sorted({os.path.dirname(m) for m in os.environ["MANIFESTS"].split("\n") if m}, key=len, reverse=True)
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8", errors="surrogateescape").rstrip("\n")
+    if not line:
+        continue
+    _, path, lit = line.split(":", 2)
     lit = lit.strip("\"")
     print(os.path.normpath(os.path.join(os.path.dirname(path), lit)))
+    if lit.startswith("/"):
+        crate = next((c for c in crates if c == "" or path.startswith(c + "/")), "")
+        print(os.path.normpath(os.path.join(crate, lit.lstrip("/"))))
     stripped = lit.lstrip("/")
     while stripped.startswith("../"):
         stripped = stripped[3:]
     print(stripped)
-' | sort -u
-)
+' <<< "$literals") || code "the list of texts the code reads failed (its reader stopped)"
+read_by_code=$(printf '%s\n' "$read_by_code" | sort -u)
 # The readmes the packages declare, as the base names them: `cargo package` and the wheel only need them to exist, so
 # rewriting one is a text, and deleting or renaming one is code.
 declared_readmes=$(

@@ -217,7 +217,7 @@ jobs:
           tags=$'v4.6.3\nv4.7.0\nv4.7.1'
           [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
           [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
-      - name: Texts only run nothing; texts with code, a text the code reads, a deleted readme, a push outside main, a tag or a first push run everything
+      - name: Texts only run nothing; texts with code, a text the code reads, a deleted readme, a broken reader, a push outside main, a tag or a first push run everything
         run: |
           set -euo pipefail
           S="$GITHUB_WORKSPACE/.github/scripts/only-texts.sh"
@@ -231,6 +231,8 @@ jobs:
           printf 'const T: &str = include_str!("../../docs/notes/pears.md");\n' > "$repo/orchard/tests/read.rs"
           printf 'pub const R: &str = include_str!("../README.md");\n' >> "$repo/orchard/src/lib.rs"
           mkdir -p "$repo/docs/data"; echo "1,2" > "$repo/docs/data/plums.csv"
+          mkdir -p "$repo/meadow/src"; printf '[package]\nname = "meadow"\n' > "$repo/meadow/Cargo.toml"; echo "# Meadow notes" > "$repo/meadow/NOTES.md"
+          printf 'pub const N: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/NOTES.md");\n' > "$repo/meadow/src/lib.rs"
           printf 'const C: &str = include_str!("../../docs/data/plums.csv");\n' >> "$repo/orchard/tests/read.rs"
           echo "pears" > "$repo/docs/notes/quinces.csv"
           echo "pears" > "$repo/docs/notes/pears.md"; echo "apples" > "$repo/docs/notes/apples.md"; echo "# top" > "$repo/GUIDE.md"
@@ -250,6 +252,10 @@ jobs:
           check false "a readme the code includes by a crate-relative path" orchard/README.md
           check false "a file of docs/ that is no .md, read by the code" docs/data/plums.csv
           check true  "a file of docs/ that is no .md, read by nothing" docs/notes/quinces.csv
+          check false "a text the code names from its manifest's directory" meadow/NOTES.md
+          fake=$(mktemp -d); printf '#!/bin/sh\nexit 1\n' > "$fake/python3"; chmod +x "$fake/python3"
+          g checkout -q --detach "$base"; echo "more" >> "$repo/docs/notes/apples.md"; g commit -q -am "a text, the reader broken"
+          got=$(cd "$repo" && PATH="$fake:$PATH" ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ] || { echo "a broken reader said $got"; exit 1; }; echo "a text only, the reader of the code broken: $got"
           check true  "a readme a crate declares, rewritten" grove/README.md
           g checkout -q --detach "$base"; g rm -q grove/README.md; g commit -q -m "drop the readme"
           got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a readme a crate declares, deleted: $got"
