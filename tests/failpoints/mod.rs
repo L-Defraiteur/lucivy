@@ -1722,3 +1722,37 @@ fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_w
     assert!(cited.is_err() || found == 1, "the second commit is refused, or its word found: never committed lost");
     Ok(())
 }
+
+/// **A fold that panics releases its slot** (24 December 2026). `run_fold` released the slot at its last line only,
+/// and the commit's own fold after `fold_once`: a panic of the fold left `in_flight` set for good, and every search
+/// of the index waited in `DictionaryFold::wait`. The door `fold_once::panic` makes the fold of a commit panic; the
+/// slot must be free within its bound, and the next commit and its search must work.
+#[test]
+fn test_failpoints_a_fold_that_panics_releases_its_slot() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    fail::cfg("fold_once::panic", "1*panic").unwrap();
+    writer.add_document(doc!(text => "a mole under the lawn"))?;
+    writer.commit()?;
+    let free = index.dictionary_fold().wait_idle_for(std::time::Duration::from_secs(10));
+    fail::remove("fold_once::panic");
+    eprintln!("after the fold panicked: the slot is {}", if free { "free" } else { "STILL TAKEN after 10 s" });
+    assert!(free, "a fold that panics releases its slot");
+    writer.add_document(doc!(text => "marrowfinch in the orchard"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let reader = index.reader()?;
+    reader.reload()?;
+    let found = reader.searcher().search(&ContainsQueryV3::new(text, "marrowfinch".to_string()), &Count)?;
+    eprintln!("the next commit's word: {found} found");
+    assert_eq!(found, 1);
+    Ok(())
+}
