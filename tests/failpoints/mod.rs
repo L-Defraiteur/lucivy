@@ -1116,6 +1116,20 @@ fn test_failpoints_a_rollback_never_commits_the_commit_it_undoes() -> ld_lucivy:
     Ok(())
 }
 
+/// A channel told, once, when a thread passes the door `name` (which never holds it).
+fn signal_at(name: &'static str) -> std::sync::mpsc::Receiver<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback(name, move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            let _ = tx.lock().unwrap().send(());
+        }
+    }).unwrap();
+    rx
+}
+
 /// Hold, once, the first thread named `thread` (any thread when `None`) that passes the door `name`.
 fn hold_at(name: &'static str, thread: Option<&'static str>) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1219,9 +1233,11 @@ fn test_failpoints_a_merge_never_commits_a_commit_that_was_refused() -> ld_luciv
     writer.add_document(doc!(text => "saltmarrow under the pier"))?;
     fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
     assert!(writer.commit().is_err(), "the commit fails");
+    let merged = signal_at("merges_done::after");
     merge_release.send(()).unwrap();
-    // The merge registers and writes meta.json, as it would before a rollback.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // The merge registers, and would write meta.json, before the rollback: wait for it, no sleep.
+    merged.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the policy's merge was registered");
+    fail::remove("merges_done::after");
     fail::remove("merge_task::after_run");
     let written = index.load_metas()?;
     writer.rollback()?;
@@ -1390,5 +1406,212 @@ fn test_failpoints_a_commit_refused_by_the_text_check_succeeds_once_played_again
     assert!(!tries[0], "the first play is refused by the check (the late worker minted the word)");
     assert_eq!(tries.get(1), Some(&true), "the same batch played again after the rollback commits");
     assert_eq!(found, 2, "and its documents are found after a reopen");
+    Ok(())
+}
+
+/// **After a refused commit, the cleaning never deletes a pair a later meta can still name** (24 December 2026, review
+/// of `7741633`, F1). The fold of the first commit runs (held at `fold_once::before_swap`); the second commit names
+/// its segment's pair and fails to write `meta.json`; released, the fold swaps, fails at its second turn
+/// (`fold_once::start`) and still asks for `meta.json`. Nothing is written after a refused commit — and the pair of
+/// the refused commit's segment, which the written meta does not name, was deleted all the same. The commit played
+/// again without a rollback then wrote a meta naming that pair, and the index no longer opened.
+#[test]
+fn test_failpoints_after_a_refused_commit_the_cleaning_never_deletes_a_pair_a_later_meta_names() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+
+    // The fold the first commit starts is held before its swap; its second turn will fail.
+    let (fold_reached, fold_release) = hold_at("fold_once::before_swap", None);
+    fail::cfg("fold_once::start", "1*off->return").unwrap();
+    writer.add_document(doc!(text => "a chapel bell at noon"))?;
+    writer.commit()?;
+    fold_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the fold reached its door");
+
+    writer.add_document(doc!(text => "gloamthistle in the churchyard"))?;
+    fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
+    let refused = writer.commit();
+    eprintln!("the second commit: {:?}", refused.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    assert!(refused.is_err(), "the second commit fails to write meta.json");
+    fold_release.send(()).unwrap();
+    index.dictionary_fold().wait_settled();
+    fail::remove("fold_once::before_swap");
+    fail::remove("fold_once::start");
+    fail::remove("save_metas");
+
+    // Played again, without a rollback.
+    let again = writer.commit();
+    eprintln!("the commit played again: {:?}", again.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap());
+    let found = match &reopened {
+        Ok(r) => r.reader()?.searcher().search(&ContainsQueryV3::new(text, "gloamthistle".to_string()), &Count)?,
+        Err(e) => { eprintln!("the index does not open again: {e}"); 0 }
+    };
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(reopened.is_ok(), "the index opens again");
+    assert_eq!(found, 1, "and the word of the commit played again is found");
+    Ok(())
+}
+
+/// **An index damaged by a former loss keeps taking commits, and says its damage once** (24 December 2026, review of
+/// `7741633`, F2). The check of `save_metas` judges only the ids at or above the last meta's `next_ids`: a merge that
+/// copies an old id without a text is not refused. The damage is made here before the writer that merges: a writer
+/// dropped past its `drop_wait` leaves a late worker that mints a word in the next writer's dictionary, and that
+/// writer commits with the check turned off (`LUCIVY_TEST_SKIP_TEXT_CHECK`), as a lucivy without it would have. Then,
+/// the check back, a merge takes the damaged segment and three commits are accepted.
+#[test]
+fn test_failpoints_an_index_damaged_by_a_former_loss_keeps_taking_commits_after_a_merge() -> ld_lucivy::Result<()> {
+    use ld_lucivy::directory::MmapDirectory;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let options = || ld_lucivy::indexer::IndexWriterOptions::builder()
+        .num_worker_threads(1).memory_budget_per_thread(20_000_000).drop_wait(std::time::Duration::from_millis(200)).build();
+
+    // The damage: a committed segment citing an id without a text.
+    let mut first: IndexWriter = index.writer_with_options(options())?;
+    first.add_document(doc!(text => "a cart on the bridge"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+    let (reached, release) = hold_at("indexer::before_documents", None);
+    first.add_document(doc!(text => "fernrattle never committed"))?;
+    reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
+    drop(first);
+    let mut second: IndexWriter = index.writer_with_options(options())?;
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fail::remove("indexer::before_documents");
+    second.add_document(doc!(text => "fernrattle by the ford"))?;
+    // SAFETY: the failpoints tests run one at a time (FailScenario); nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("LUCIVY_TEST_SKIP_TEXT_CHECK", "1"); }
+    let damaged = second.commit();
+    unsafe { std::env::remove_var("LUCIVY_TEST_SKIP_TEXT_CHECK"); }
+    damaged?;
+    index.dictionary_fold().wait_settled();
+    drop(second);
+    let holes = dictionary_holes(&Index::open(MmapDirectory::open(dir.path()).unwrap())?, text).1;
+    eprintln!("the index damaged before the writer that merges: {holes} minted id(s) without a text");
+
+    // A writer that merges every two segments, then three commits.
+    let mut writer: IndexWriter = index.writer_with_options(options())?;
+    let mut policy = ld_lucivy::indexer::LogMergePolicy::default();
+    policy.set_min_num_segments(2);
+    writer.set_merge_policy(Box::new(policy));
+    let mut accepted = 0;
+    for words in ["a lamp in the mill", "a goose on the green", "a kettle on the hob"] {
+        writer.add_document(doc!(text => words))?;
+        let r = writer.commit();
+        eprintln!("commit: {:?}", r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+        if r.is_ok() { accepted += 1; }
+        index.dictionary_fold().wait_settled();
+    }
+    writer.wait_merging_threads()?;
+    let segments = index.searchable_segment_ids()?.len();
+    eprintln!("{accepted} of 3 commits accepted; {segments} segment(s) after the merges");
+    assert!(holes > 0, "the index was damaged before the merge");
+    assert_eq!(accepted, 3, "three commits are accepted on the damaged index");
+    Ok(())
+}
+
+/// Make a writer whose dictionary holds a word a late worker minted without a pair: a first writer, its worker held
+/// at `indexer::before_documents` while it indexes `word`, is dropped past its 200 ms `drop_wait`; the worker, released
+/// once the second writer is made, mints `word` in the second writer's dictionary, and its segment is never committed.
+fn writer_after_a_late_worker(index: &Index, text: ld_lucivy::schema::Field, word: &str) -> ld_lucivy::Result<IndexWriter> {
+    let options = || ld_lucivy::indexer::IndexWriterOptions::builder()
+        .num_worker_threads(1).memory_budget_per_thread(20_000_000).drop_wait(std::time::Duration::from_millis(200)).build();
+    let mut first: IndexWriter = index.writer_with_options(options())?;
+    first.add_document(doc!(text => "a ditch along the lane"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+    let (reached, release) = hold_at("indexer::before_documents", None);
+    first.add_document(doc!(text => format!("{word} never committed")))?;
+    reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
+    drop(first);
+    let second: IndexWriter = index.writer_with_options(options())?;
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fail::remove("indexer::before_documents");
+    Ok(second)
+}
+
+/// **A word a late worker minted before the meta of a first commit is refused when a second commit cites it**
+/// (24 December 2026, review of the threshold rule). The first commit of the next writer writes `next_ids` from the
+/// shared counter, past the late worker's id: a check that judged only the ids above the last meta's `next_ids` let
+/// the second commit write the word lost. Every segment the last meta does not name is checked whole.
+#[test]
+fn test_failpoints_a_word_a_late_worker_minted_before_a_first_commit_is_refused_when_a_second_cites_it() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer = writer_after_a_late_worker(&index, text, "briarmoth")?;
+    writer.add_document(doc!(text => "a cart without its horse"))?;
+    let first = writer.commit();
+    eprintln!("the first commit, the late word not cited: {:?}", first.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    writer.add_document(doc!(text => "briarmoth over the hedge"))?;
+    let second = writer.commit();
+    eprintln!("the second commit, citing the late word: {:?}", second.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "briarmoth".to_string()), &Count)?;
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(second.is_err() || found == 1, "the second commit is refused, or its word found: never committed lost");
+    Ok(())
+}
+
+/// **A refused segment taken by a merge stays refused** (24 December 2026, review of the threshold rule). After a
+/// commit refused for a word without a text, a compaction merges the refused segment, left committed in RAM, with
+/// committed ones; the next commit must still refuse: the former losses are those the sources named by the last meta
+/// written already cited, never those of a segment no meta named.
+#[test]
+fn test_failpoints_a_refused_segment_taken_by_a_merge_stays_refused() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer = writer_after_a_late_worker(&index, text, "rookspindle")?;
+    writer.add_document(doc!(text => "rookspindle on the steeple"))?;
+    let refused = writer.commit();
+    eprintln!("the commit citing the late word: {:?}", refused.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    assert!(refused.is_err(), "the commit citing the late word is refused");
+    let merged = writer.compact(1_000_000);
+    eprintln!("the compaction after it: {:?}", merged.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    writer.add_document(doc!(text => "a gate left open"))?;
+    let after = writer.commit();
+    eprintln!("the commit after the merge: {:?}", after.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "rookspindle".to_string()), &Count)?;
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(after.is_err() || found == 1, "the commit after the merge is refused too, or the word found: never committed lost");
     Ok(())
 }
