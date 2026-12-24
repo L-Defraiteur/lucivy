@@ -411,6 +411,11 @@ impl Directory for MmapDirectory {
     /// removed before the file is deleted.
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
         let full_path = self.resolve_path(path);
+        // The mapping of a deleted file leaves the cache (24 December 2026): a file written again under the name
+        // would be read from the former bytes while someone still held them. Who holds them keeps reading them.
+        if let Ok(mut cache) = self.inner.mmap_cache.write() {
+            cache.cache.remove(&full_path);
+        }
         fs::remove_file(full_path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 DeleteError::FileDoesNotExist(path.to_owned())

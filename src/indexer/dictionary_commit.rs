@@ -252,9 +252,10 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
     }
     let t = std::time::Instant::now();
     let field_ids = snapshot.field_ids.clone();
-    let mut next_generation = snapshot.next_generation.max(1);
+    let mut next_generation = fold.first_free_generation(snapshot.next_generation.max(1));
     let generation = next_generation;
     next_generation += 1;
+    fold.served_up_to(next_generation);
     // A pending pair absent in every field is gone, not empty (a segment is named pending only for a pair it
     // minted): stop the fold, the pair stays named, the readers say it is missing.
     for uuid in &snapshot.pending_segments {
@@ -300,6 +301,7 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         compacted = Some(merged.len());
         let compact = next_generation;
         next_generation += 1;
+        fold.served_up_to(next_generation);
         remove_leftovers(directory, compact, &field_ids)?;
         for &field_id in &field_ids {
             compact_generations(directory, &merged, field_id, compact)?;
@@ -385,10 +387,12 @@ pub(crate) fn compact_dead_texts(
     if snapshot.generations.is_empty() {
         return Ok(report);
     }
-    let mut next_generation = snapshot.next_generation.max(1);
+    let fold = index.dictionary_fold().clone();
+    let mut next_generation = fold.first_free_generation(snapshot.next_generation.max(1));
     let generation = next_generation;
     let reprieve = next_generation + 1;
     next_generation += 2;
+    fold.served_up_to(next_generation);
     remove_leftovers(directory, generation, &field_ids)?;
     remove_leftovers(directory, reprieve, &field_ids)?;
     // The reprieve of the last compaction, if a fold has not merged it away since.
