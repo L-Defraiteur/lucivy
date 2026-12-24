@@ -3,6 +3,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "common/views.rs"]
+mod views;
 
 use lucivy_core::maintenance::MaintenanceRequest;
 use lucivy_core::query::SchemaConfig;
@@ -502,7 +504,7 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
 /// within its bound, and every word written is found after a reopen. `LUCIVY_STRESS_SECS` changes the minute.
 #[test]
 fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     let _scenario = fail::FailScenario::setup();
     allow_stacks();
     std::env::set_var("LUCIVY_DICT_MAX_PENDING", "2");
@@ -521,48 +523,80 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
     let stop = AtomicBool::new(false);
     let written = AtomicUsize::new(0);
     let (commits, searches) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+    // When each thread began the operation it is in, in ms since `t0`, plus one (0: between two operations).
+    let t0 = std::time::Instant::now();
+    let now_ms = || t0.elapsed().as_millis() as u64 + 1;
+    let busy: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
+    // A thread still in one operation this long after the stop is frozen: well past the bound a search waits for a
+    // fold (`LUCIVY_DICT_WAIT_MS`, 30 s), so that a search slowed by that wait is not taken for a freeze.
+    const FROZEN_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
     std::thread::scope(|s| {
-        let done = done_tx.clone();
-        let (index, stop, written, commits, word) = (&index, &stop, &written, &commits, &word);
-        s.spawn(move || {
+        let (index, stop, written, commits, word, busy, now_ms) = (&index, &stop, &written, &commits, &word, &busy, &now_ms);
+        let mut threads: Vec<(String, std::thread::ScopedJoinHandle<'_, ()>)> = Vec::new();
+        threads.push(("the writer".to_string(), s.spawn(move || {
             let mut n = 0u64;
             while !stop.load(Ordering::SeqCst) {
+                busy[0].store(now_ms(), Ordering::SeqCst);
                 for _ in 0..5 {
                     index.add_document_json(n, &serde_json::json!({ "content": format!("{} near the old weir", word(n)) })).unwrap();
                     n += 1;
                 }
                 index.commit().unwrap();
+                busy[0].store(0, Ordering::SeqCst);
                 written.store(n as usize, Ordering::SeqCst);
                 commits.fetch_add(1, Ordering::SeqCst);
             }
-            let _ = done.send("writer");
-        });
+        })));
         for t in 0..3 {
-            let done = done_tx.clone();
-            let (index, stop, written, searches) = (index, stop, written, &searches);
-            s.spawn(move || {
+            let searches = &searches;
+            threads.push((format!("searcher {t}"), s.spawn(move || {
                 let mut k = t as u64;
                 while !stop.load(Ordering::SeqCst) {
                     let n = written.load(Ordering::SeqCst) as u64;
                     if n > 0 {
+                        busy[1 + t].store(now_ms(), Ordering::SeqCst);
                         let _ = contains_nodes(index, &word(k % n));
+                        busy[1 + t].store(0, Ordering::SeqCst);
                         searches.fetch_add(1, Ordering::SeqCst);
                         k += 7;
                     }
                 }
-                let _ = done.send("searcher");
-            });
+            })));
         }
         std::thread::sleep(std::time::Duration::from_secs(secs));
         stop.store(true, Ordering::SeqCst);
-        for _ in 0..4 {
-            if done_rx.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
-                // A panic here would wait for the frozen threads at the end of the scope: say who waits on whom, stop.
-                eprintln!("searches and commits did not end within 30 s of the stop: {}", wait_graph());
-                std::process::abort();
+        let stopped = std::time::Instant::now();
+        while threads.iter().any(|(_, h)| !h.is_finished()) && stopped.elapsed() < FROZEN_AFTER {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // A thread that panicked is joined and named with its message; it used to be waited for, then taken for a
+        // freeze ("did not end within 30 s", abort) — three runs of 24 December 2026.
+        let (mut panicked, mut frozen) = (Vec::new(), Vec::new());
+        for (i, (name, thread)) in threads.into_iter().enumerate() {
+            if thread.is_finished() {
+                if let Err(panic) = thread.join() {
+                    panicked.push(format!("{name} panicked: {}", views::panic_message(panic)));
+                }
+            } else {
+                let since = busy[i].load(Ordering::SeqCst);
+                let held = if since == 0 { "between two operations".to_string() }
+                    else { format!("in one operation for {} s", (now_ms() - since) / 1000) };
+                frozen.push(format!("{name}, {held}"));
             }
         }
+        let ended = stopped.elapsed();
+        if !frozen.is_empty() {
+            // Frozen threads cannot be joined, and the end of the scope would wait for them: say who waits on whom, stop.
+            eprintln!("frozen, not slow: {} still running {ended:?} after the stop; {}{}",
+                frozen.join("; "),
+                if panicked.is_empty() { String::new() } else { format!("and {}; ", panicked.join("; ")) },
+                wait_graph());
+            std::process::abort();
+        }
+        if ended > std::time::Duration::from_secs(5) {
+            eprintln!("slow, not frozen: every thread ended, the last {ended:?} after the stop");
+        }
+        assert!(panicked.is_empty(), "a thread panicked: {}", panicked.join("; "));
     });
     std::env::remove_var("LUCIVY_DICT_MAX_PENDING");
     let total = written.load(Ordering::SeqCst) as u64;
@@ -791,4 +825,69 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents()
     assert_eq!(before, vec![2, 3], "past its bound, the search finds the documents of the pending pair");
     assert_eq!(before, after, "the same documents as after the fold");
     index.close().unwrap();
+}
+
+/// **A search result is read in the view it was found in, even when the reader reloads inside the call that reads
+/// it** (24 December 2026, ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`). The door
+/// `ShardedHandle::before_resolving_results` opens at the start of every resolution; there, once, every segment of
+/// the index is merged into one (`compact`, which reloads the reader), as a commit or another search's reload would
+/// between a search and its reads. Before the fix, a result read in the view of the moment panicked on its segment
+/// number or named another document, at every run; after, every resolution reads the documents it found, with their
+/// highlights.
+#[test]
+fn a_result_is_read_in_its_own_view_when_the_reader_reloads_at_the_door() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use views::{Layout, Resolver};
+    const DOOR: &str = "ShardedHandle::before_resolving_results";
+    let _scenario = fail::FailScenario::setup();
+
+    let at_the_door = |layout: Layout, resolver: Resolver| -> Result<(), String> {
+        let dir = common::scratch("result-view-door");
+        let (index, query, expected) = views::build(dir.path().to_str().unwrap(), layout);
+        let index = Arc::new(index);
+        let arm = || {
+            let index = Arc::clone(&index);
+            let once = AtomicBool::new(false);
+            fail::cfg_callback(DOOR, move || {
+                if !once.swap(true, Ordering::SeqCst) {
+                    index.compact(1_000_000).expect("the merge at the door");
+                }
+            })
+            .unwrap();
+        };
+        let outcome = views::judge(&expected, || match resolver {
+            Resolver::SearchWithDocs => {
+                arm();
+                let hits = index.search_with_docs(&query, 100)?;
+                hits.iter()
+                    .map(|h| match h.highlights.get("content") {
+                        Some(spans) if !spans.is_empty() => Ok(views::stored_text(&index, &h.doc)),
+                        _ => Err(format!("no highlight for {:?}", views::stored_text(&index, &h.doc))),
+                    })
+                    .collect()
+            }
+            _ => {
+                let results = index.search(&query, 100, None)?;
+                arm();
+                views::resolve(&index, resolver, &results)
+            }
+        });
+        // The callback holds a clone of the index: removed before the close.
+        fail::remove(DOOR);
+        index.close().unwrap();
+        outcome
+    };
+
+    let mut wrong = Vec::new();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        for resolver in [Resolver::NodeIds, Resolver::FetchDocs, Resolver::SearchWithDocs] {
+            let outcome = at_the_door(layout, resolver);
+            eprintln!("{layout:?} / {resolver:?}: {}", outcome.as_ref().err().map(String::as_str).unwrap_or("right"));
+            if let Err(e) = outcome {
+                wrong.push(format!("{layout:?} / {resolver:?}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "every result is read in the view it was found in:\n{}", wrong.join("\n"));
 }
