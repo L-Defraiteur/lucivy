@@ -96,16 +96,23 @@ pub(crate) struct SegmentUpdaterShared {
 }
 
 impl SegmentUpdaterShared {
+    /// Write `meta.json` from the segments committed in RAM and the live dictionary. Returns whether it wrote:
+    /// nothing is written once the updater is killed, nor outside a commit after a refused one (`commit_refused`), and
+    /// a caller that cleans up after the write (consumed pairs, collection) must then clean nothing (24 December 2026,
+    /// review of `7741633`, F1).
     pub(crate) fn save_metas(
         &self,
         opstamp: Opstamp,
         commit_message: Option<String>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<bool> {
         if self.commit_refused.load(Ordering::Acquire) && !self.in_commit.load(Ordering::Acquire) {
             info!("meta.json not written outside a commit: the last commit failed, and was not followed by one");
-            return Ok(());
+            return Ok(false);
         }
-        if self.is_alive() {
+        if !self.is_alive() {
+            return Ok(false);
+        }
+        {
             let index = &self.index;
             let directory = index.directory();
             let mut committed_segment_metas = self.segment_manager.committed_segment_metas();
@@ -138,7 +145,7 @@ impl SegmentUpdaterShared {
             save_metas(&index_meta, directory.box_clone().borrow_mut())?;
             self.store_meta(&index_meta);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the last meta

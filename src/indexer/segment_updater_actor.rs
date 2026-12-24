@@ -437,6 +437,8 @@ impl SegmentUpdaterState {
             _ => Ok(()),
         };
         self.shared.pending_merge_tasks.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // Test door: a batch of policy merges is registered (and its meta.json written, or not); it only signals.
+        crate::fail_point!("merges_done::after");
         r?;
         cascade
     }
@@ -466,8 +468,10 @@ impl SegmentUpdaterState {
         // generation. Like the dictionary fold and compaction, which already read the current meta.
         let _ = (opstamp, payload);
         let current = self.shared.load_meta();
-        self.shared.save_metas(current.opstamp, current.payload.clone())?;
-        let _ = garbage_collect_files(&self.shared)?;
+        // Not written (a refused commit): no collection either.
+        if self.shared.save_metas(current.opstamp, current.payload.clone())? {
+            let _ = garbage_collect_files(&self.shared)?;
+        }
         Ok(())
     }
 
@@ -579,7 +583,10 @@ impl SegmentUpdaterState {
             }
             if report.generation.is_some() {
                 let meta = self.shared.load_meta();
-                self.shared.save_metas(meta.opstamp, meta.payload.clone())?;
+                if !self.shared.save_metas(meta.opstamp, meta.payload.clone())? {
+                    return Err(crate::LucivyError::SystemError(
+                        "dictionary compaction: meta.json not written, the last commit failed: roll back or commit first".into()));
+                }
                 super::dictionary_commit::delete_consumed_pairs(&self.shared)?;
                 garbage_collect_files(&self.shared)?;
             }
@@ -777,10 +784,12 @@ pub(crate) fn create_segment_updater_actor(
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
             let meta = su.shared.load_meta();
             // After a failed commit, save_metas writes nothing here (`commit_refused`): the fold's generation waits
-            // for the next commit's meta.json.
+            // for the next commit's meta.json, and nothing is cleaned up — no pair deleted, no file collected.
             let r = su.shared.save_metas(meta.opstamp, meta.payload.clone())
-                .and_then(|()| super::dictionary_commit::delete_consumed_pairs(&su.shared))
-                .and_then(|()| garbage_collect_files(&su.shared).map(|_| ()));
+                .and_then(|wrote| if wrote {
+                    super::dictionary_commit::delete_consumed_pairs(&su.shared)
+                        .and_then(|()| garbage_collect_files(&su.shared).map(|_| ()))
+                } else { Ok(()) });
             if let Err(e) = r {
                 eprintln!("[segment_updater] persisting the folded dictionary failed: {e}");
             }

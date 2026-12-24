@@ -247,6 +247,8 @@ pub(crate) fn run_fold(
 /// (and compact), then swap the live dictionary. Returns false when nothing
 /// was pending.
 fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
+    // Test door: a turn of the fold that fails before it reads anything.
+    crate::fail_point!("fold_once::start", |_| Err(crate::LucivyError::SystemError("injected fold failure".into())));
     let fold = index.dictionary_fold().clone();
     let directory = index.directory();
     let dictionary = live_dictionary(index)?;
@@ -521,7 +523,10 @@ pub(crate) fn delete_consumed_pairs(shared: &Arc<SegmentUpdaterShared>) -> crate
             named.extend(d.pending_segments);
         }
     }
-    for meta in shared.segment_manager.committed_segment_metas() {
+    // The segments of the meta written, not those committed in RAM (24 December 2026, review of `7741633`, F1): a
+    // segment a refused commit marked committed in RAM is not in it, its pair is pending in the live dictionary, and
+    // deleting it left a later meta naming a pair gone.
+    for meta in written.segments.iter() {
         let uuid = meta.id().uuid_string();
         if named.contains(&uuid) {
             continue;
