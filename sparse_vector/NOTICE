@@ -1,13 +1,17 @@
 sparse-vector
-Copyright 2026 Lucie Defraiteur
+Copyright 2026 Lucie Defraiteur, Luciform Research
 
-This crate is licensed under the MIT license (see LICENSE).
+This crate is licensed under the Apache License, Version 2.0 (see LICENSE),
+from version 4.8.0 on. Versions published before 4.8.0 remain under the
+MIT license they were published with.
 
 It is original work. Its design — remapping token ids to dense dimensions,
 posting lists carrying a suffix-maximum ceiling, batch scoring of id windows
 and WAND-style pruning — is inspired by the sparse index of Qdrant
-(https://github.com/qdrant/qdrant, Apache License 2.0). No code is derived
-from it.
+(https://github.com/qdrant/qdrant, Apache License 2.0). This is an
+inspiration only: no code is taken or derived from Qdrant.
 
 This crate is a member of the lucivy workspace (ld-lucivy, lucivy-core,
-luciole, lucistore), which is licensed under the MIT license as well.
+luciole, lucistore), which is licensed under the Apache License 2.0 as well
+from version 4.8.0 on; see the NOTICE of the lucivy repository for the code
+those crates take from other projects.
