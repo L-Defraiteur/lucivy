@@ -738,6 +738,9 @@ fn test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word()
     drop(index);
 
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
     let (minted, missing) = dictionary_holes(&reopened, text);
     eprintln!("index reopened: {found_reopened} document(s) found; dictionary {missing} of {minted} minted ids without a text; meta {:?}",
@@ -785,6 +788,9 @@ fn test_failpoints_a_reader_behind_the_disk_always_catches_up() -> ld_lucivy::Re
         "the reader behind takes the parts of the new meta.json");
     assert_eq!((found_first, found_last), (1, 1), "and finds the later words");
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found_reopened = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "harrowmint".to_string()), &Count)?;
     eprintln!("reopened: {found_reopened} found");
     assert_eq!(found_reopened, 1);
@@ -835,6 +841,9 @@ fn test_failpoints_a_failed_commit_then_a_rollback_leaves_no_dictionary_ahead_an
     index.dictionary_fold().wait_settled();
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let (minted, missing) = dictionary_holes(&reopened, text);
     let searcher = reopened.reader()?.searcher();
     let found_after = searcher.search(&ContainsQueryV3::new(text, "signal".to_string()), &Count)?;
@@ -1026,6 +1035,9 @@ fn test_failpoints_a_new_writer_after_a_dropped_one_loses_no_word() -> ld_lucivy
     let found_here = reader.searcher().search(&query, &Count)?;
     drop(second);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
     eprintln!("the word written again by the second writer: {found_here} found on the same index, {found_reopened} after a reopen");
     assert_eq!((found_here, found_reopened), (1, 1), "the second writer's word is found");
@@ -1064,6 +1076,9 @@ fn test_failpoints_a_writer_made_on_a_handle_behind_the_disk_mints_no_id_twice()
     behind.dictionary_fold().wait_settled();
     drop(late);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let twice = ids_with_two_texts(&reopened, text);
     let searcher = reopened.reader()?.searcher();
     let counts: Vec<usize> = ["sorrelwick", "marlpenny", "quillberry"].iter()
@@ -1108,6 +1123,9 @@ fn test_failpoints_a_rollback_never_commits_the_commit_it_undoes() -> ld_lucivy:
     let same_segments = after.segments.iter().map(|s| s.id()).collect::<Vec<_>>() == before.segments.iter().map(|s| s.id()).collect::<Vec<_>>();
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "caskmallow".to_string()), &Count)?;
     eprintln!("after the rollback: meta.json has {} segment(s), {} before; the rolled back word: {found} found after a reopen",
         after.segments.len(), before.segments.len());
@@ -1244,6 +1262,9 @@ fn test_failpoints_a_merge_never_commits_a_commit_that_was_refused() -> ld_luciv
     fail::remove("save_metas");
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "saltmarrow".to_string()), &Count)?;
     eprintln!("before the refused commit: {} document(s); written by the merge after it: {}; the refused word after a reopen: {found}",
         before.segments.iter().map(|s| s.num_docs()).sum::<u32>(), written.segments.iter().map(|s| s.num_docs()).sum::<u32>());
@@ -1293,6 +1314,9 @@ fn test_failpoints_a_generation_number_used_again_never_serves_the_former_bytes(
         index.sfx_dictionary().map(|d| d.meta().clone()));
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
     eprintln!("after a reopen: {found_reopened}");
     drop(held);
@@ -1344,6 +1368,9 @@ fn test_failpoints_the_drop_of_a_writer_waits_at_most_its_bound_and_a_late_word_
     index.dictionary_fold().wait_settled();
     drop(second);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "hollowquince".to_string()), &Count)?;
     eprintln!("after a reopen: {found} document(s) found");
     assert!(committed.is_err() || found == 1, "the word is found, or the commit failed saying so: never committed lost");
@@ -1401,6 +1428,9 @@ fn test_failpoints_a_commit_refused_by_the_text_check_succeeds_once_played_again
     index.dictionary_fold().wait_settled();
     drop(second);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "duskwillow".to_string()), &Count)?;
     eprintln!("tries {tries:?}; after a reopen: {found} document(s) found");
     assert!(!tries[0], "the first play is refused by the check (the late worker minted the word)");
@@ -1460,6 +1490,9 @@ fn test_failpoints_after_a_refused_commit_the_cleaning_never_deletes_a_pair_a_la
     eprintln!("after a reopen: {found} document(s) found");
     assert!(reopened.is_ok(), "the index opens again");
     assert_eq!(found, 1, "and the word of the commit played again is found");
+    let lost_after_reopen = lost_words(reopened.as_ref().unwrap());
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     Ok(())
 }
 
@@ -1577,6 +1610,9 @@ fn test_failpoints_a_word_a_late_worker_minted_taken_again_after_a_commit_is_wri
     index.dictionary_fold().wait_settled();
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "briarmoth".to_string()), &Count)?;
     eprintln!("after a reopen: {found} document(s) found");
     assert!(second.is_err() || found == 1, "the second commit is refused, or its word found: never committed lost");
@@ -1613,6 +1649,9 @@ fn test_failpoints_a_refused_segment_taken_by_a_merge_stays_refused() -> ld_luci
     index.dictionary_fold().wait_settled();
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "rookspindle".to_string()), &Count)?;
     eprintln!("after a reopen: {found} document(s) found");
     assert!(after.is_err() || found == 1, "the commit after the merge is refused too, or the word found: never committed lost");
@@ -1656,6 +1695,9 @@ fn test_failpoints_a_commit_played_again_after_a_refusal_answers_success_and_the
     eprintln!("the next commit: {:?}", next.as_ref().map(|_| ()).map_err(|e| e.to_string()));
     writer.wait_merging_threads()?;
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let searcher = reopened.reader()?.searcher();
     let found = (searcher.search(&ContainsQueryV3::new(text, "wrenthorn".to_string()), &Count)?,
         searcher.search(&ContainsQueryV3::new(text, "dovecote".to_string()), &Count)?);
@@ -1666,18 +1708,19 @@ fn test_failpoints_a_commit_played_again_after_a_refusal_answers_success_and_the
     Ok(())
 }
 
-/// **A word a late worker mints during a first commit is refused when a second commit cites it** (24 December 2026,
-/// the path rag3db-review found). The late worker of a dropped writer mints the word while the next writer's first
-/// commit is held after `fold_new_texts`: the entry carries the new epoch, `forget_before` keeps it, and the meta of
-/// that commit counts its id in `next_ids`. The second commit cites the word, meets it as minted already, writes no
-/// text: it must be refused, never written lost — a check of the ids above `next_ids` only let it through.
-#[test]
-fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_when_a_second_cites_it() -> ld_lucivy::Result<()> {
+/// What became of a word a late worker minted during a first commit, cited by a second one: the second commit's
+/// answer, the documents a search finds (whole forms included, then `strict_separators`, which does not take them),
+/// and the ids cited without a text after a reopen.
+struct LateWordOutcome { cited: Result<(), String>, found: usize, found_strict: usize, lost: usize }
+
+/// The late worker of a dropped writer indexes `late_text` and mints its words while the next writer's first commit
+/// is held after `fold_new_texts`: the entries carry the new epoch, `forget_before` keeps them, and the meta of that
+/// commit counts their ids in `next_ids`. The second commit indexes `cited_text`.
+fn a_late_word_during_a_first_commit(late_text: &str, cited_text: &str, word: &str) -> ld_lucivy::Result<LateWordOutcome> {
     use ld_lucivy::collector::Count;
     use ld_lucivy::directory::MmapDirectory;
     use ld_lucivy::query::ContainsQueryV3;
 
-    let _scenario = fail::FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let mut schema_builder = Schema::builder();
     let text = schema_builder.add_text_field("text", TEXT);
@@ -1690,7 +1733,7 @@ fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_w
     first.commit()?;
     index.dictionary_fold().wait_settled();
     let (worker_reached, worker_release) = hold_at("indexer::before_documents", None);
-    first.add_document(doc!(text => "hazelwick never committed"))?;
+    first.add_document(doc!(text => late_text))?;
     worker_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
     drop(first);
 
@@ -1700,7 +1743,7 @@ fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_w
     let (first_commit, second) = std::thread::scope(|s| {
         let committing = s.spawn(move || { let r = second.commit(); (r, second) });
         commit_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit reached its door");
-        // The late worker mints its word now, in the epoch of the held commit.
+        // The late worker mints its words now, in the epoch of the held commit.
         worker_release.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         commit_release.send(()).unwrap();
@@ -1709,17 +1752,43 @@ fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_w
     let mut second = second;
     fail::remove("indexer::before_documents");
     fail::remove("commit::after_fold_new_texts");
-    eprintln!("the first commit, the late word minted while it ran: {:?}", first_commit.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    eprintln!("the first commit, the late words minted while it ran: {:?}", first_commit.as_ref().map(|_| ()).map_err(|e| e.to_string()));
     index.dictionary_fold().wait_settled();
-    second.add_document(doc!(text => "hazelwick along the lane"))?;
-    let cited = second.commit();
-    eprintln!("the second commit, citing the late word: {:?}", cited.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    second.add_document(doc!(text => cited_text))?;
+    let cited = second.commit().map(|_| ()).map_err(|e| e.to_string());
     index.dictionary_fold().wait_settled();
     drop(second);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
-    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "hazelwick".to_string()), &Count)?;
-    eprintln!("after a reopen: {found} document(s) found");
-    assert!(cited.is_err() || found == 1, "the second commit is refused, or its word found: never committed lost");
+    let searcher = reopened.reader()?.searcher();
+    let found = searcher.search(&ContainsQueryV3::new(text, word.to_string()), &Count)?;
+    let found_strict = searcher.search(&ContainsQueryV3::new(text, word.to_string()).with_strict_separators(true), &Count)?;
+    let lost = lost_words(&reopened);
+    eprintln!("the second commit: {cited:?}; after a reopen: {found} found, {found_strict} with strict separators, {lost} id(s) cited without a text");
+    Ok(LateWordOutcome { cited, found, found_strict, lost })
+}
+
+/// **A word a late worker mints during a first commit is refused when a second commit cites it with the same
+/// sequel** (24 December 2026, the path rag3db-review found). The same text twice: the word and its whole form get the
+/// same ids in both documents, so that a lost id is the whole word's. The second commit must be refused, or its word
+/// found with no id cited without a text — a check of the ids above `next_ids` only let it write the word lost.
+#[test]
+fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_when_a_second_cites_it() -> ld_lucivy::Result<()> {
+    let _scenario = fail::FailScenario::setup();
+    let o = a_late_word_during_a_first_commit("hazelwick along the lane", "hazelwick along the lane", "hazelwick")?;
+    assert!(o.cited.is_err() || (o.found == 1 && o.lost == 0), "the second commit is refused, or its word found with no id lost");
+    Ok(())
+}
+
+/// **The same, the sequels different, read with strict separators** (24 December 2026). With different sequels the
+/// whole forms differ and are written again, so that a plain `contains` finds the word through them; only the first
+/// chunk, shared, is lost. A search with `strict_separators`, which does not take the whole forms, and the count of
+/// the ids cited without a text, see it.
+#[test]
+fn test_failpoints_a_late_word_with_another_sequel_is_refused_or_kept_whole_under_strict_separators() -> ld_lucivy::Result<()> {
+    let _scenario = fail::FailScenario::setup();
+    let o = a_late_word_during_a_first_commit("hazelwick never committed", "hazelwick along the lane", "hazelwick")?;
+    assert!(o.cited.is_err() || (o.found_strict == 1 && o.lost == 0),
+        "the second commit is refused, or its word found with strict separators and no id lost");
     Ok(())
 }
 
@@ -1811,6 +1880,9 @@ fn test_failpoints_a_collection_that_fails_after_the_meta_never_fails_the_commit
     index.dictionary_fold().wait_settled();
     drop(writer);
     let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let lost_after_reopen = lost_words(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_after_reopen}");
+    assert_eq!(lost_after_reopen, 0, "no id cited without a text after a reopen");
     let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "larchmoss".to_string()), &Count)?;
     eprintln!("after a reopen: {found} document(s) found");
     assert!(committed.is_ok(), "the commit answers Ok: its meta.json is written");
