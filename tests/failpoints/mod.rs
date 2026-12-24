@@ -1308,3 +1308,62 @@ fn test_failpoints_the_drop_of_a_writer_waits_at_most_its_bound_and_a_late_word_
     assert!(committed.is_err() || found == 1, "the word is found, or the commit failed saying so: never committed lost");
     Ok(())
 }
+
+/// **A commit refused by the check of the texts succeeds once played again after a rollback** (24 December 2026). A
+/// host that indexes in a loop must not meet the same refusal at every turn. The refusal comes from a late worker of a
+/// dropped writer (held at `indexer::before_documents` past `drop_wait`) that minted the word in the next writer's
+/// dictionary; the rollback reopens the dictionary afresh, and the same batch played again commits, its word found
+/// after a reopen.
+#[test]
+fn test_failpoints_a_commit_refused_by_the_text_check_succeeds_once_played_again_after_a_rollback() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let options = || ld_lucivy::indexer::IndexWriterOptions::builder()
+        .num_worker_threads(1).memory_budget_per_thread(20_000_000).drop_wait(std::time::Duration::from_millis(200)).build();
+    let mut first: IndexWriter = index.writer_with_options(options())?;
+    first.add_document(doc!(text => "a mill wheel turning"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+    let (reached, release) = hold_at("indexer::before_documents", None);
+    first.add_document(doc!(text => "duskwillow never committed"))?;
+    reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker reached its door");
+    drop(first);
+    let mut second: IndexWriter = index.writer_with_options(options())?;
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fail::remove("indexer::before_documents");
+
+    let batch = ["duskwillow along the towpath", "a heron and duskwillow"];
+    let play = |writer: &mut IndexWriter| -> ld_lucivy::Result<u64> {
+        for words in batch {
+            writer.add_document(doc!(text => words))?;
+        }
+        writer.commit()
+    };
+    let first_try = play(&mut second);
+    eprintln!("the batch, first played: {:?}", first_try.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    let mut tries = vec![first_try.is_ok()];
+    if first_try.is_err() {
+        second.rollback()?;
+        let again = play(&mut second);
+        eprintln!("the same batch, played again after the rollback: {:?}", again.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+        tries.push(again.is_ok());
+    }
+    index.dictionary_fold().wait_settled();
+    drop(second);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "duskwillow".to_string()), &Count)?;
+    eprintln!("tries {tries:?}; after a reopen: {found} document(s) found");
+    assert!(!tries[0], "the first play is refused by the check (the late worker minted the word)");
+    assert_eq!(tries.get(1), Some(&true), "the same batch played again after the rollback commits");
+    assert_eq!(found, 2, "and its documents are found after a reopen");
+    Ok(())
+}
