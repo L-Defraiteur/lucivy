@@ -141,6 +141,20 @@ impl DictionaryFold {
         }
     }
 
+    /// `wait_idle`, for `bound` at most: whether no fold runs any more.
+    pub fn wait_idle_for(&self, bound: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            inner = self.done.wait_timeout(inner, deadline - now).unwrap().0;
+        }
+        true
+    }
+
     /// Block while a fold runs, and leave the "changed" flag to the searches.
     pub fn wait_idle(&self) {
         let mut inner = self.inner.lock().unwrap();

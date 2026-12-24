@@ -967,6 +967,15 @@ impl<D: Document> Drop for IndexWriter<D> {
                            returns without them", self.options.drop_wait);
             }
         }
+        // The fold of the dictionary this writer started ends too before its lock is released (24 December 2026): a
+        // writer of another process that took the lock meanwhile would write the generation number the fold is
+        // writing. Within the same bound; past it, the drop says so and returns.
+        if !luciole::scheduler::in_actor_handler() && !self.index.dictionary_fold().wait_idle_for(self.options.drop_wait) {
+            warn!("IndexWriter dropped: the dictionary fold still runs after {:?}; the lock is released without it",
+                self.options.drop_wait);
+            eprintln!("[index_writer] dropped: the dictionary fold still runs after {:?}; the lock is released without it",
+                self.options.drop_wait);
+        }
     }
 }
 
