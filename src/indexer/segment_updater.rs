@@ -86,6 +86,8 @@ pub(crate) struct SegmentUpdaterShared {
     pub(crate) commit_refused: AtomicBool,
     /// A commit is being handled: its own `save_metas` writes, whatever `commit_refused` says.
     pub(crate) in_commit: AtomicBool,
+    /// The damage of a former loss (ids cited without a text, below the meta's `next_ids`) was said once.
+    pub(crate) damage_reported: AtomicBool,
     #[allow(dead_code)]
     pub(crate) stamper: Stamper,
     pub(crate) event_bus: Arc<EventBus<IndexEvent>>,
@@ -150,28 +152,69 @@ impl SegmentUpdaterShared {
 
     /// A shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the last meta
     /// written did not have and whose `.gmap` cites an id no part of the live dictionary holds a text for.
+    ///
+    /// Every such segment is checked whole (24 December 2026). When texts are missing, the `.gmap`s of the segments
+    /// the last meta written names and `segments` no longer does — the sources of the merges since — are read: an id
+    /// one of them already cited without a text is a former loss (an index damaged before this writer), said once in
+    /// the log and let through, so that a damaged index keeps taking commits; any other missing id is refused. The
+    /// sources are taken from the last meta written, never from the merge itself: a merge of a segment a refused
+    /// commit left in RAM must not make its lost word pass for an old one.
     fn check_new_segments_have_their_texts(&self, segments: &[SegmentMeta]) -> crate::Result<()> {
         let index = &self.index;
         if index.settings().sfx_version != crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION {
             return Ok(());
         }
         let Some(dictionary) = index.sfx_dictionary() else { return Ok(()) };
-        let before: HashSet<SegmentId> = self.load_meta().segments.iter().map(|m| m.id()).collect();
-        for meta in segments.iter().filter(|m| !before.contains(&m.id())) {
-            // The `.gmap` file itself, not a `SegmentReader`: this runs in the updater's handler, where opening a
-            // reader may wait on the scheduler.
+        let last = self.load_meta();
+        let before: HashSet<SegmentId> = last.segments.iter().map(|m| m.id()).collect();
+        // The `.gmap` file itself, not a `SegmentReader`: this runs in the updater's handler, where opening a reader
+        // may wait on the scheduler.
+        let gmap_ids = |meta: &SegmentMeta, field_id: u32| -> crate::Result<Option<Vec<u32>>> {
             let segment = index.segment(meta.clone());
+            let Ok(file) = segment.open_read_custom(&format!("{field_id}.gmap")) else { return Ok(None) };
+            let bytes = file.read_bytes()?;
+            Ok(crate::suffix_fst::gmap::GmapReader::open(bytes.as_slice()).map(|g| g.iter().collect()))
+        };
+        let mut former_losses: Option<std::collections::HashMap<u32, HashSet<u32>>> = None;
+        for meta in segments.iter().filter(|m| !before.contains(&m.id())) {
             for &field_id in meta.sfx_field_ids() {
-                let Ok(file) = segment.open_read_custom(&format!("{field_id}.gmap")) else { continue };
-                let bytes = file.read_bytes()?;
-                let Some(gmap) = crate::suffix_fst::gmap::GmapReader::open(bytes.as_slice()) else { continue };
+                let Some(ids) = gmap_ids(meta, field_id)? else { continue };
                 let texts = dictionary.field(field_id).and_then(|f| f.termtexts_reader());
-                let missing = gmap.iter().filter(|&id| !texts.as_ref().is_some_and(|t| t.text(id).is_some())).count();
-                if missing > 0 {
+                let has_text = |id: u32| texts.as_ref().is_some_and(|t| t.text(id).is_some());
+                let missing: Vec<u32> = ids.iter().copied().filter(|&id| !has_text(id)).collect();
+                if missing.is_empty() {
+                    continue;
+                }
+                // Only now: the ids the sources of the merges since the last meta already cited without a text.
+                if former_losses.is_none() {
+                    let now: HashSet<SegmentId> = segments.iter().map(|m| m.id()).collect();
+                    let mut losses: std::collections::HashMap<u32, HashSet<u32>> = Default::default();
+                    for source in last.segments.iter().filter(|m| !now.contains(&m.id())) {
+                        for &f in source.sfx_field_ids() {
+                            let Some(source_ids) = gmap_ids(source, f)? else { continue };
+                            let source_texts = dictionary.field(f).and_then(|d| d.termtexts_reader());
+                            let entry = losses.entry(f).or_default();
+                            entry.extend(source_ids.into_iter()
+                                .filter(|&id| !source_texts.as_ref().is_some_and(|t| t.text(id).is_some())));
+                        }
+                    }
+                    former_losses = Some(losses);
+                }
+                let old = former_losses.as_ref().and_then(|l| l.get(&field_id));
+                let new_losses = missing.iter().filter(|&&id| !old.is_some_and(|o| o.contains(&id))).count();
+                if new_losses > 0 {
                     return Err(LucivyError::SystemError(format!(
-                        "meta.json about to name segment {} whose .gmap cites {missing} id(s) of field {} that no part \
-                         of the live dictionary {:?} holds a text for: their words would be lost",
-                        meta.id().uuid_string(), field_id, dictionary.meta())));
+                        "meta.json about to name segment {} whose .gmap cites {new_losses} id(s) of field {field_id} that no \
+                         part of the live dictionary {:?} holds a text for: their words would be lost",
+                        meta.id().uuid_string(), dictionary.meta())));
+                }
+                if !self.damage_reported.swap(true, Ordering::AcqRel) {
+                    let line = format!("this index holds {} id(s) of field {field_id} cited without a text, from a loss \
+                        before this writer (segment {}, merged from segments that cited them already): their words answer \
+                        nothing. It keeps serving; to get them back, rebuild the index from its documents",
+                        missing.len(), meta.id().uuid_string());
+                    warn!("{line}");
+                    eprintln!("[dictionary] {line}");
                 }
             }
         }
@@ -395,6 +438,7 @@ impl SegmentUpdater {
             killed: AtomicBool::new(false),
             commit_refused: AtomicBool::new(false),
             in_commit: AtomicBool::new(false),
+            damage_reported: AtomicBool::new(false),
             stamper,
             event_bus: Arc::new(EventBus::new()),
             pending_merge_tasks: std::sync::atomic::AtomicUsize::new(0),
