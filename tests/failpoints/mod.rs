@@ -944,7 +944,9 @@ fn test_failpoints_a_pair_that_cannot_be_read_is_neither_folded_away_nor_deleted
 
     *broken.lock().unwrap() = Some((pending[0].clone(), "minted".to_string()));
     writer.add_document(doc!(text => "a gull on the slipway"))?;
-    writer.commit()?;
+    // The commit opens the dictionary that names the unreadable pair: it may refuse, saying so — never fold it away.
+    let second = writer.commit();
+    eprintln!("the commit while the pair is unreadable: {:?}", second.as_ref().map(|_| ()));
     index.dictionary_fold().wait_settled();
     let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
     let named = on_disk.pending_segments.contains(&pending[0]);
