@@ -86,6 +86,8 @@ pub(crate) struct SegmentUpdaterShared {
     pub(crate) commit_refused: AtomicBool,
     /// A commit is being handled: its own `save_metas` writes, whatever `commit_refused` says.
     pub(crate) in_commit: AtomicBool,
+    /// The commit being handled wrote its `meta.json` (set by `save_metas`, read by the commit's handler).
+    pub(crate) committed_meta: AtomicBool,
     /// The damage of a former loss (ids cited without a text, below the meta's `next_ids`) was said once.
     pub(crate) damage_reported: AtomicBool,
     #[allow(dead_code)]
@@ -146,6 +148,11 @@ impl SegmentUpdaterShared {
             };
             save_metas(&index_meta, directory.box_clone().borrow_mut())?;
             self.store_meta(&index_meta);
+        }
+        // A commit that wrote its meta.json is done: whatever failed before is behind it (24 December 2026, G1).
+        if self.in_commit.load(Ordering::Acquire) {
+            self.committed_meta.store(true, Ordering::Release);
+            self.commit_refused.store(false, Ordering::Release);
         }
         Ok(true)
     }
@@ -438,6 +445,7 @@ impl SegmentUpdater {
             killed: AtomicBool::new(false),
             commit_refused: AtomicBool::new(false),
             in_commit: AtomicBool::new(false),
+            committed_meta: AtomicBool::new(false),
             damage_reported: AtomicBool::new(false),
             stamper,
             event_bus: Arc::new(EventBus::new()),
