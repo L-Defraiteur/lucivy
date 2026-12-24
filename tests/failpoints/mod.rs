@@ -1756,3 +1756,29 @@ fn test_failpoints_a_fold_that_panics_releases_its_slot() -> ld_lucivy::Result<(
     assert_eq!(found, 1);
     Ok(())
 }
+
+/// **A pending pair that cannot be read fails the reading, saying so, while its fold never ends** (24 December 2026).
+/// Past its bound a search walks the pending pairs; a pair that cannot be read must then fail it, never be skipped. The
+/// slot of the writer held, its commit's pair stays pending; another `Index` on a directory where that pair answers an
+/// I/O error cannot open its dictionary, and says which pair.
+#[test]
+fn test_failpoints_a_pending_pair_that_cannot_be_read_fails_the_reading_while_its_fold_never_ends() -> ld_lucivy::Result<()> {
+    use ld_lucivy::directory::MmapDirectory;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (index, writer, _text, pending) = dictionary_index_with_a_pending_pair(dir.path(), "wychelm by the pound")?;
+    assert!(index.dictionary_fold().begin(), "the fold slot held: the pair never folds");
+    let broken = std::sync::Arc::new(std::sync::Mutex::new(Some((pending[0].clone(), "minted".to_string()))));
+    let flaky = FlakyDirectory { inner: Box::new(MmapDirectory::open(dir.path()).unwrap()), broken };
+    let opened = Index::open(flaky);
+    index.dictionary_fold().finish();
+    drop(writer);
+    let error = match opened {
+        Ok(_) => panic!("the dictionary opened without the pending pair it names"),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("the reading over an unreadable pending pair: {error}");
+    assert!(error.contains(&pending[0]), "the error names the pair: {error}");
+    Ok(())
+}
