@@ -328,6 +328,7 @@ impl SegmentUpdaterState {
         // racing the policy's) must still answer the waiter: an unanswered
         // request is a panic on its side ("actor died without replying").
         let prepare = |this: &mut Self| -> crate::Result<Vec<(MergeOperation, Vec<SegmentEntry>)>> {
+            this.refuse_merges_after_a_refused_commit()?;
             this.refuse_if_merging(&batch_ids)?;
             // Validate every operation before marking anything: a plan made
             // a moment ago can name a segment a cascade has merged away, and
@@ -468,10 +469,16 @@ impl SegmentUpdaterState {
         // generation. Like the dictionary fold and compaction, which already read the current meta.
         let _ = (opstamp, payload);
         let current = self.shared.load_meta();
-        // Not written (a refused commit): no collection either.
-        if self.shared.save_metas(current.opstamp, current.payload.clone())? {
-            let _ = garbage_collect_files(&self.shared)?;
+        // Not written (a refused commit): no collection either, and the merges are not a success — a compaction or
+        // an explicit merge that waits for them is told so.
+        if !self.shared.save_metas(current.opstamp, current.payload.clone())? {
+            if self.shared.commit_refused.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(crate::LucivyError::SystemError(
+                    "merge: meta.json not written, the last commit failed: roll back or commit first".into()));
+            }
+            return Ok(());
         }
+        let _ = garbage_collect_files(&self.shared)?;
         Ok(())
     }
 
@@ -482,6 +489,16 @@ impl SegmentUpdaterState {
     /// policy was wired to commit). Explicit merges that overlap a running
     /// one are refused, not queued — the caller can retry after
     /// `wait_merging_threads`, or set `NoMergePolicy` to drive merges itself.
+    /// An explicit merge or a compaction after a refused commit (24 December 2026): its `meta.json` could not be
+    /// written (`commit_refused`), and answering success would hide it. Refused before any work, saying why.
+    fn refuse_merges_after_a_refused_commit(&self) -> crate::Result<()> {
+        if self.shared.commit_refused.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::LucivyError::SystemError(
+                "merge refused: the last commit failed and its meta.json was not written: roll back or commit first".into()));
+        }
+        Ok(())
+    }
+
     fn refuse_if_merging(&self, ids: &[crate::index::SegmentId]) -> crate::Result<()> {
         if let Some(id) = ids.iter().find(|id| self.merging.contains(id)) {
             return Err(crate::LucivyError::InvalidArgument(format!(
@@ -494,6 +511,7 @@ impl SegmentUpdaterState {
         &mut self,
         merge_operation: MergeOperation,
     ) -> crate::Result<()> {
+        self.refuse_merges_after_a_refused_commit()?;
         self.refuse_if_merging(merge_operation.segment_ids())?;
         let meta = self.shared.load_meta();
 
