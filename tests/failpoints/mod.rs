@@ -1618,3 +1618,107 @@ fn test_failpoints_a_refused_segment_taken_by_a_merge_stays_refused() -> ld_luci
     assert!(after.is_err() || found == 1, "the commit after the merge is refused too, or the word found: never committed lost");
     Ok(())
 }
+
+/// **A commit played again after a refusal answers success, and the next commits too** (24 December 2026, review of
+/// `58a8de5`, G1). The commit played again without a rollback wrote its `meta.json`, then the merge the policy
+/// proposed was refused (`commit_refused` still set), and the commit answered a failure, its documents written — at
+/// every turn while the policy proposed a merge.
+#[test]
+fn test_failpoints_a_commit_played_again_after_a_refusal_answers_success_and_the_next_ones_too() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    let mut policy = ld_lucivy::indexer::LogMergePolicy::default();
+    policy.set_min_num_segments(2);
+    writer.set_merge_policy(Box::new(policy));
+    writer.add_document(doc!(text => "a stile in the hedge"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+
+    writer.add_document(doc!(text => "wrenthorn by the brook"))?;
+    fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
+    let refused = writer.commit();
+    fail::remove("save_metas");
+    assert!(refused.is_err(), "the commit fails to write meta.json");
+    let again = writer.commit();
+    eprintln!("the commit played again: {:?}", again.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    writer.add_document(doc!(text => "a dovecote on the green"))?;
+    let next = writer.commit();
+    eprintln!("the next commit: {:?}", next.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    writer.wait_merging_threads()?;
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let searcher = reopened.reader()?.searcher();
+    let found = (searcher.search(&ContainsQueryV3::new(text, "wrenthorn".to_string()), &Count)?,
+        searcher.search(&ContainsQueryV3::new(text, "dovecote".to_string()), &Count)?);
+    eprintln!("after a reopen: {found:?}");
+    assert!(again.is_ok(), "the commit played again answers success: its meta.json is written");
+    assert!(next.is_ok(), "and the next commit too");
+    assert_eq!(found, (1, 1), "their words are found after a reopen");
+    Ok(())
+}
+
+/// **A word a late worker mints during a first commit is refused when a second commit cites it** (24 December 2026,
+/// the path rag3db-review found). The late worker of a dropped writer mints the word while the next writer's first
+/// commit is held after `fold_new_texts`: the entry carries the new epoch, `forget_before` keeps it, and the meta of
+/// that commit counts its id in `next_ids`. The second commit cites the word, meets it as minted already, writes no
+/// text: it must be refused, never written lost — a check of the ids above `next_ids` only let it through.
+#[test]
+fn test_failpoints_a_word_a_late_worker_mints_during_a_first_commit_is_refused_when_a_second_cites_it() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let options = || ld_lucivy::indexer::IndexWriterOptions::builder()
+        .num_worker_threads(1).memory_budget_per_thread(20_000_000).drop_wait(std::time::Duration::from_millis(200)).build();
+    let mut first: IndexWriter = index.writer_with_options(options())?;
+    first.add_document(doc!(text => "a churn in the dairy"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+    let (worker_reached, worker_release) = hold_at("indexer::before_documents", None);
+    first.add_document(doc!(text => "hazelwick never committed"))?;
+    worker_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
+    drop(first);
+
+    let mut second: IndexWriter = index.writer_with_options(options())?;
+    second.add_document(doc!(text => "a trough by the gate"))?;
+    let (commit_reached, commit_release) = hold_at("commit::after_fold_new_texts", None);
+    let (first_commit, second) = std::thread::scope(|s| {
+        let committing = s.spawn(move || { let r = second.commit(); (r, second) });
+        commit_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit reached its door");
+        // The late worker mints its word now, in the epoch of the held commit.
+        worker_release.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        commit_release.send(()).unwrap();
+        committing.join().unwrap()
+    });
+    let mut second = second;
+    fail::remove("indexer::before_documents");
+    fail::remove("commit::after_fold_new_texts");
+    eprintln!("the first commit, the late word minted while it ran: {:?}", first_commit.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    second.add_document(doc!(text => "hazelwick along the lane"))?;
+    let cited = second.commit();
+    eprintln!("the second commit, citing the late word: {:?}", cited.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(second);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "hazelwick".to_string()), &Count)?;
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(cited.is_err() || found == 1, "the second commit is refused, or its word found: never committed lost");
+    Ok(())
+}
