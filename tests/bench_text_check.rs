@@ -1,8 +1,10 @@
 //! **The cost of the check that a commit's new segments find their texts** (24 December 2026). `save_metas` refuses a
 //! segment whose `.gmap` cites an id no part of the live dictionary holds a text for; this measures a large indexing
 //! with and without it (`LUCIVY_TEST_SKIP_TEXT_CHECK=1`). Run by hand, in release:
-//! `cargo test --release --test bench_text_check -- --ignored --nocapture`, with `BENCH_TEXT_CHECK_DOCS` and
-//! `BENCH_TEXT_CHECK_COMMITS` to change the corpus (6 000 documents in 60 commits by default).
+//! `cargo test --release --features failpoints --test bench_text_check -- --ignored --nocapture` (the switch is read
+//! only in a build with the test doors), with `BENCH_TEXT_CHECK_DOCS` and `BENCH_TEXT_CHECK_COMMITS` to change the
+//! corpus (6 000 documents in 60 commits by default).
+#![cfg(feature = "failpoints")]
 
 use std::time::{Duration, Instant};
 
