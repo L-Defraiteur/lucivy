@@ -1,3 +1,19 @@
+Lucivy 4.7.3 — 24 December 2026
+===============================
+
+- **Fix: the words of a shard dictionary's pair are no longer lost when a reload or another process lands across a
+  fold** (`sfx_version` 4). Three windows, each with its witness under `tests/failpoints`:
+  - `delete_consumed_pairs` deleted the pairs a fold consumed without the meta lock a reader holds from its read of
+    `meta.json` to the opening of the dictionary: a reader reloading in between answered nothing for their words,
+    without an error, until its next reload. It now tries the lock without waiting and leaves the pairs to the next
+    commit when a reader holds it.
+  - A part `meta.json` names and the disk lacks was skipped in silence. The meta is now read once more, and a part
+    still missing is an error that names it (`SfxDictionary::missing_parts`, new).
+  - A reload of the writer's own index between a commit's swap of the dictionary and its `meta.json` reopened the
+    dictionary without the commit's pairs, and the commit wrote a meta without them: their words were lost on disk.
+    A dictionary ahead of the disk is now kept, and `IndexWriter::rollback` brings it back to `meta.json`.
+- The form of an index does not change: 4.7.3 writes and reads the same files as 4.7.2.
+
 Lucivy 4.7.2 — 23 December 2026
 ===============================
 
