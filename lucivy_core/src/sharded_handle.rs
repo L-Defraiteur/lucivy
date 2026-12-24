@@ -3483,7 +3483,7 @@ impl ShardedHandle {
             // open its dictionary in between. The dictionary is reloaded from the delta's meta inside it (META_LOCK,
             // then lock_meta: the order of every reload), and the lock is released before the reader's reload below.
             shard.reopen_writer_after(|| {
-                let _meta_lock = shard.index.directory().acquire_lock(&ld_lucivy::directory::META_LOCK)
+                let _meta_lock = ld_lucivy::Directory::acquire_lock(shard.index.directory(), &ld_lucivy::directory::META_LOCK)
                     .map_err(|e| format!("meta lock: {e}"))?;
                 lucistore::fs_utils::apply_delta(&shard_path, shard_delta)?;
                 shard.index.reload_sfx_dictionary().map_err(|e| format!("dictionary: {e}"))
