@@ -534,3 +534,77 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
     assert!(lost.is_empty(), "every word written is found after a reopen");
     reopened.close().unwrap();
 }
+
+/// **A delta applied while a reader of the same handle reloads leaves the dictionary of the delta** (24 December
+/// 2026, the same class as a revert). `apply_sharded_delta` writes the delta's files and `meta.json`; a reader of the
+/// same shard that read the meta of before and opens its dictionary afterwards must not put the older one back. The
+/// door `Index::load_metas#before_dictionary` holds the reader after its read while the delta is applied.
+#[test]
+fn a_delta_applied_while_a_reader_of_the_same_handle_reloads_leaves_the_dictionary_of_the_delta() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-during-the-delta";
+    let _scenario = fail::FailScenario::setup();
+    let scratch = common::scratch("delta-while-reloading");
+    let src_dir = scratch.path().join("src").to_str().unwrap().to_string();
+    let dst_dir = scratch.path().join("dst").to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let src = ShardedHandle::create(&src_dir, &config).unwrap();
+    src.add_document_json(1, &serde_json::json!({ "content": "a weathervane on the barn" })).unwrap();
+    src.commit().unwrap();
+    src.close().unwrap();
+    drop(src);
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            let t = to.join(e.file_name());
+            if p.is_dir() { copy_tree(&p, &t); }
+            else if !e.file_name().to_string_lossy().ends_with(".lock") { std::fs::copy(&p, &t).unwrap(); }
+        }
+    }
+    copy_tree(Path::new(&src_dir), Path::new(&dst_dir));
+    let client_versions = lucistore::delta_sharded::compute_shard_versions(Path::new(&dst_dir), 1).unwrap();
+    let src = ShardedHandle::open(&src_dir).unwrap();
+    src.add_document_json(2, &serde_json::json!({ "content": "quernstile in the delta" })).unwrap();
+    src.commit().unwrap();
+    src.shard(0).unwrap().index.dictionary_fold().wait_settled();
+    let blob = src.export_sharded_delta(&src_dir, &client_versions).unwrap();
+    src.close().unwrap();
+    drop(src);
+
+    let dst = ShardedHandle::open(&dst_dir).unwrap();
+    let shard = dst.shard(0).unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            bounded_release(&release_rx);
+        }
+    }).unwrap();
+    std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
+        let apply = s.spawn(|| dst.apply_sharded_delta(&dst_dir, &blob));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        apply.join().unwrap().unwrap();
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+
+    let bytes = std::fs::read(Path::new(&dst_dir).join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    let held = shard.index.sfx_dictionary().unwrap();
+    eprintln!("after the delta: meta.json names {on_disk:?}; the shard holds {:?}, next ids {:?}", held.meta(), held.next_ids());
+    let found = contains_nodes(&dst, "quernstile");
+    eprintln!("the word of the delta: {found:?}");
+    assert!(held.same_parts(&on_disk) && held.next_ids() == on_disk.next_ids, "the shard holds the dictionary of the delta");
+    assert_eq!(found, vec![2], "and finds the word of the delta");
+    dst.close().unwrap();
+}
