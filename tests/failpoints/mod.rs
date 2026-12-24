@@ -1782,3 +1782,38 @@ fn test_failpoints_a_pending_pair_that_cannot_be_read_fails_the_reading_while_it
     assert!(error.contains(&pending[0]), "the error names the pair: {error}");
     Ok(())
 }
+
+/// **A collection that fails after the commit's `meta.json` never makes the commit answer a failure** (24 December
+/// 2026, review of `a6d7a80`, G1 bis). In the commit's graph the collection follows the write of `meta.json`; a
+/// collection that failed — a full disk, an I/O error on the lock — made the commit answer a failure, its documents
+/// written. The door `gc::fail` makes it fail; the commit must answer `Ok` and its word be found after a reopen.
+#[test]
+fn test_failpoints_a_collection_that_fails_after_the_meta_never_fails_the_commit() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a pump in the yard"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    writer.add_document(doc!(text => "larchmoss under the eaves"))?;
+    fail::cfg("gc::fail", "1*return").unwrap();
+    let committed = writer.commit();
+    fail::remove("gc::fail");
+    eprintln!("the commit whose collection fails: {:?}", committed.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "larchmoss".to_string()), &Count)?;
+    eprintln!("after a reopen: {found} document(s) found");
+    assert!(committed.is_ok(), "the commit answers Ok: its meta.json is written");
+    assert_eq!(found, 1, "and its word is found after a reopen");
+    Ok(())
+}
