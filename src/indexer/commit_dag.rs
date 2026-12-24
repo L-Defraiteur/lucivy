@@ -434,10 +434,23 @@ impl Node for GCNode {
         vec![PortDef::trigger("done")]
     }
     fn execute(&mut self, ctx: &mut NodeContext) -> Result<(), String> {
-        let result = super::segment_updater::garbage_collect_files(&self.shared)
-            .map_err(|e| format!("gc: {e}"))?;
-        ctx.metric("deleted_files", result.deleted_files.len() as f64);
-        ctx.info(&format!("GC removed {} files", result.deleted_files.len()));
+        // Test door: a collection that fails after the meta was written.
+        let collected = (|| -> crate::Result<crate::directory::GarbageCollectionResult> {
+            crate::fail_point!("gc::fail", |_| Err(crate::LucivyError::SystemError("injected collection failure".into())));
+            super::segment_updater::garbage_collect_files(&self.shared)
+        })();
+        // After save: the meta is written, the commit is done (24 December 2026, review of `a6d7a80`, G1 bis). A
+        // collection that fails — a full disk, an I/O error on the lock — is said in the log, and collects next time.
+        match collected {
+            Ok(result) => {
+                ctx.metric("deleted_files", result.deleted_files.len() as f64);
+                ctx.info(&format!("GC removed {} files", result.deleted_files.len()));
+            }
+            Err(e) => {
+                warn!("collection after the commit's meta.json failed, it collects next time: {e}");
+                eprintln!("[segment_updater] collection after the commit's meta.json failed, it collects next time: {e}");
+            }
+        }
         ctx.trigger("done");
         Ok(())
     }

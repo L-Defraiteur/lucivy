@@ -235,11 +235,22 @@ impl SegmentUpdaterState {
             true,
         ).map_err(|e| crate::LucivyError::SystemError(format!("build DAG: {e}")))?;
 
-        let dag_result = luciole::execute_dag(&mut dag, None)
-            .map_err(|e| crate::LucivyError::SystemError(format!("execute DAG: {e}")))?;
+        let dag_result = match luciole::execute_dag(&mut dag, None) {
+            Ok(r) => Some(r),
+            // Its meta.json written, the commit is done: what failed after is said, never answered as a failure, and
+            // the commit goes on (24 December 2026, G1 bis).
+            Err(e) if self.shared.committed_meta.load(std::sync::atomic::Ordering::Acquire) => {
+                warn!("commit {opstamp}: meta.json written, a step after it failed: {e}");
+                eprintln!("[segment_updater] commit {opstamp}: meta.json written, a step after it failed: {e}");
+                None
+            }
+            Err(e) => return Err(crate::LucivyError::SystemError(format!("execute DAG: {e}"))),
+        };
 
         if crate::diag::is_verbose() {
-            eprintln!("{}", dag_result.display_summary());
+            if let Some(dag_result) = &dag_result {
+                eprintln!("{}", dag_result.display_summary());
+            }
         }
 
         // The meta.json is written: the commit is done (24 December 2026, review of `58a8de5`, G1). What follows —
