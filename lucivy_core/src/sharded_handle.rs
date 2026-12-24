@@ -3478,7 +3478,16 @@ impl ShardedHandle {
             // `close()` included — would write a meta.json naming segments
             // the delta removed. Release it before touching the files,
             // recreate it from the new meta after.
-            shard.reopen_writer_after(|| lucistore::fs_utils::apply_delta(&shard_path, shard_delta))?;
+            // Under the meta lock a reader reloading holds from its read of meta.json to the opening of the dictionary
+            // it names, as a revert (24 December 2026): a reader of the same shard that read the meta of before cannot
+            // open its dictionary in between. The dictionary is reloaded from the delta's meta inside it (META_LOCK,
+            // then lock_meta: the order of every reload), and the lock is released before the reader's reload below.
+            shard.reopen_writer_after(|| {
+                let _meta_lock = shard.index.directory().acquire_lock(&ld_lucivy::directory::META_LOCK)
+                    .map_err(|e| format!("meta lock: {e}"))?;
+                lucistore::fs_utils::apply_delta(&shard_path, shard_delta)?;
+                shard.index.reload_sfx_dictionary().map_err(|e| format!("dictionary: {e}"))
+            })?;
 
             shard.reader.reload()
                 .map_err(|e| format!("shard_{shard_id} reload: {e}"))?;
