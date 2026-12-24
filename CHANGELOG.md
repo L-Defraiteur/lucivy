@@ -1,18 +1,34 @@
 Lucivy 4.6.7 — 24 December 2026
 ===============================
 
-- **Fix: the words of a shard dictionary's pair are no longer lost when a reload or another process lands across a
-  fold** (`sfx_version` 4). Three windows, each with its witness under `tests/failpoints`:
-  - `delete_consumed_pairs` deleted the pairs a fold consumed without the meta lock a reader holds from its read of
-    `meta.json` to the opening of the dictionary: a reader reloading in between answered nothing for their words,
-    without an error, until its next reload. It now tries the lock without waiting and leaves the pairs to the next
-    commit when a reader holds it.
-  - A part `meta.json` names and the disk lacks was skipped in silence. The meta is now read once more, and a part
-    still missing is an error that names it (`SfxDictionary::missing_parts`, new).
-  - A reload of the writer's own index between a commit's swap of the dictionary and its `meta.json` reopened the
-    dictionary without the commit's pairs, and the commit wrote a meta without them: their words were lost on disk.
-    A dictionary ahead of the disk is now kept, and `IndexWriter::rollback` brings it back to `meta.json`.
-- The form of an index does not change: 4.6.7 writes and reads the same files as 4.6.6.
+- **Fix: the words of a shard dictionary are no longer lost, nor answered for in silence, when reloads, searches,
+  folds, merges, rollbacks, reverts or deltas cross** (`sfx_version` 4). Each fix has its witness under
+  `tests/failpoints` (ld-lucivy) or `lucivy_core/tests/test_failpoints.rs`:
+  - **Only a writer can be ahead of the disk.** While an `IndexWriter` lives on an index, a reload never touches its
+    dictionary; with none, the dictionary is always the one `meta.json` names, opened afresh, under the index's meta
+    lock. A reload of the writer's own index between a commit's swap and its `meta.json` lost the commit's pairs on
+    disk; a search through `residency` did the same.
+  - The pairs a fold consumed are deleted under `META_LOCK`, tried without waiting, and only those the last written
+    `meta.json` no longer names; nothing is cleaned when that meta was not written.
+  - A part `meta.json` names and the disk lacks, or cannot read, is no longer skipped in silence: the meta is read
+    once more, then an error names the part (`SfxDictionary::missing_parts`, new). Only "the file does not exist"
+    is skipped; any other read error stops the fold, the compaction or the commit, and the pair stays pending.
+  - A new writer starts from the disk, after the former fold; the drop of a writer waits for its workers and its
+    fold at most `IndexWriterOptions::drop_wait` (5 s, new) and says so past it.
+  - A rollback kills the updater first; after a refused commit no `meta.json` is written outside a commit, and a
+    compaction or an explicit merge fails saying so. A commit that wrote its `meta.json` answers success, whatever
+    fails after (the collection, the merges of the policy), saying it in the log.
+  - `save_metas` refuses, in every build, a new segment that cites an id without a text, so that a lost word is an
+    error, never written in silence; an id a merge's source already lacked (an index damaged before) is said once in
+    the log and let through.
+  - A generation number is never written twice in a process; `MmapDirectory::delete` drops the mapping it deletes.
+  - `revert_to` and `apply_sharded_delta` write `meta.json` and reload the dictionary under `META_LOCK`.
+  - The fold slot is released whatever happens, a panic of the fold included; a search waits for a fold at most
+    `LUCIVY_DICT_WAIT_MS` (30 s), then answers over the pending pairs, the same documents.
+- **The form of an index does not change**: no change to `index_meta.rs`, `INDEX_FORMAT_VERSION`, the footers or the
+  segment components, no new file written. An index written by 4.6.6 opens as it is, and that version
+  opens what this one writes. One difference: an index that already lacks a dictionary part its `meta.json` names
+  (left by the former loss) no longer opens amputated in silence, but fails naming the part.
 
 Lucivy 4.6.6 — 24 December 2026
 ===============================
