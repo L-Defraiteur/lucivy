@@ -4,6 +4,22 @@
 
 [**Try the live playground**](https://l-defraiteur.github.io/lucivy/) — runs entirely in your browser via WASM.
 
+### What's new in 4.6.7
+
+- **Words of the shared dictionary are no longer lost** when commits, searches, merges or reloads cross on the same
+  index (`sfx_version` 4). In some of those orders a commit could leave words without their text: the documents were
+  there, but a search no longer found them, and the loss stayed after a reopen. 4.6.7 closes every such window we
+  found; a commit that would write such a word now fails instead of writing it.
+- **An index already damaged by that loss no longer opens in silence**: opening it fails with an error that names the
+  missing dictionary file. Rebuild that index from your documents (or restore a copy taken before the damage); nothing
+  else has to change. Indexes that are whole open as they are: the form of the index does not change, and 4.6.6 still
+  opens what 4.6.7 writes.
+- **Two new settings, both with a default that needs no change**:
+  - a writer that is dropped waits up to 5 s for its workers and its dictionary fold before letting go
+    (`IndexWriterOptions::drop_wait` in the Rust engine), and says so in the log past it;
+  - `LUCIVY_DICT_WAIT_MS` (environment variable read by `lucivy-core`, default 30000): how long a search waits for a dictionary fold in
+    progress; past it, it answers from the not-yet-folded texts, with the same documents, and says so once in the log.
+
 ### What's new in 4.6.6
 
 - **Each published crate takes its siblings at their exact version**: a `lucivy-core` from crates.io no longer
