@@ -265,12 +265,14 @@ fn the_collection_never_deletes_generations_json_written_while_it_runs() {
     assert!(path.exists(), "the collection deleted generations.json, written while it ran");
 }
 
-/// The texts the live dictionary of `index` holds for `field`: what a search of the dictionary can find.
-fn dictionary_texts(index: &Index, field: ld_lucivy::schema::Field) -> std::collections::HashSet<String> {
-    let Some(dictionary) = index.sfx_dictionary() else { return Default::default() };
-    let Some(part) = dictionary.field(field.field_id()) else { return Default::default() };
-    let Some(texts) = part.termtexts_reader() else { return Default::default() };
-    texts.iter().map(|(_, text, _)| text.to_string()).collect()
+/// `(minted, missing)`: the ids below the next id that the live dictionary of `index` names for `field`, and those of
+/// them no part it opened holds a text for (ids are dense per field; nothing here deletes a document).
+fn dictionary_holes(index: &Index, field: ld_lucivy::schema::Field) -> (u64, u64) {
+    let Some(dictionary) = index.sfx_dictionary() else { return (0, 0) };
+    let minted = dictionary.meta().next_ids.get(&field.field_id()).copied().unwrap_or(0);
+    let texts = dictionary.field(field.field_id()).and_then(|f| f.termtexts_reader());
+    let missing = (0..minted).filter(|&id| !texts.as_ref().is_some_and(|t| t.text(id as u32).is_some())).count() as u64;
+    (minted, missing)
 }
 
 /// **An index opened while a fold lands still finds the words of the folded pairs** (24 December 2026). `Index::open`
@@ -341,20 +343,18 @@ fn test_failpoints_an_index_opened_while_a_fold_lands_finds_the_folded_words() -
     release_tx.send(()).unwrap();
     let opened = opener.join().unwrap()?;
     fail::remove("Index::open#before_dictionary");
-    let held_after_open = dictionary_texts(&opened, text);
-    eprintln!("dictionary held by the second index right after Index::open: {} texts, \"quillmarrow\" {}; its meta: {:?}",
-        held_after_open.len(),
-        if held_after_open.contains("quillmarrow") { "present" } else { "absent" },
+    let (minted, missing) = dictionary_holes(&opened, text);
+    eprintln!("dictionary of the second index right after Index::open: {missing} of {minted} minted ids without a text; its meta: {:?}",
         opened.sfx_dictionary().map(|d| d.meta().clone()));
     let query = ContainsQueryV3::new(text, "quillmarrow".to_string());
     let reader = opened.reader()?;
     let first = reader.searcher().search(&query, &Count)?;
-    let held_after_reader = dictionary_texts(&opened, text);
-    eprintln!("after reader(): {first} document(s) found, dictionary {} texts, \"quillmarrow\" {}",
-        held_after_reader.len(), if held_after_reader.contains("quillmarrow") { "present" } else { "absent" });
+    let (minted, missing) = dictionary_holes(&opened, text);
+    eprintln!("after reader(): {first} document(s) found; dictionary {missing} of {minted} minted ids without a text");
     reader.reload()?;
     let after_reload = reader.searcher().search(&query, &Count)?;
-    eprintln!("after reload(): {after_reload} document(s) found");
+    let (minted, missing) = dictionary_holes(&opened, text);
+    eprintln!("after reload(): {after_reload} document(s) found; dictionary {missing} of {minted} minted ids without a text");
     assert_eq!(first, 1, "the second index finds the word of the folded pair at its first search");
     assert_eq!(after_reload, 1, "and after a reload");
     Ok(())

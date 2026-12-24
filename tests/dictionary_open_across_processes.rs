@@ -4,10 +4,10 @@
 //! lock a reload takes. Here a child process — this same test binary, `WITNESS_ROLE=writer` — commits one new word at a
 //! time, lets the background fold consume the pending pairs and compact the generations, and collects the files. The
 //! parent opens the index again and again with `Index::open`, and searches the words the writer had committed before
-//! that open. It counts the opens whose dictionary lacked a committed word, and the searches that found nothing, at the
+//! that open. It counts the opens whose dictionary had minted ids without a text (a part named by the `meta.json` it
+//! read and gone when it opened it), and the searches that found nothing, at the
 //! first search and after a reload. No failpoint: two real processes, the timing as it falls.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -46,12 +46,14 @@ fn committed_words(dir: &Path) -> Vec<String> {
     complete.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// The texts the live dictionary of `index` holds for `field`.
-fn dictionary_texts(index: &Index, field: Field) -> HashSet<String> {
-    let Some(dictionary) = index.sfx_dictionary() else { return Default::default() };
-    let Some(part) = dictionary.field(field.field_id()) else { return Default::default() };
-    let Some(texts) = part.termtexts_reader() else { return Default::default() };
-    texts.iter().map(|(_, text, _)| text.to_string()).collect()
+/// `(minted, missing)`: the ids below the next id that the live dictionary of `index` names for `field`, and those of
+/// them no part it opened holds a text for (ids are dense per field; nothing here deletes a document).
+fn dictionary_holes(index: &Index, field: Field) -> (u64, u64) {
+    let Some(dictionary) = index.sfx_dictionary() else { return (0, 0) };
+    let minted = dictionary.meta().next_ids.get(&field.field_id()).copied().unwrap_or(0);
+    let texts = dictionary.field(field.field_id()).and_then(|f| f.termtexts_reader());
+    let missing = (0..minted).filter(|&id| !texts.as_ref().is_some_and(|t| t.text(id as u32).is_some())).count() as u64;
+    (minted, missing)
 }
 
 /// The child: commit one word at a time, fold, collect; log each word once its commit returned.
@@ -76,9 +78,9 @@ struct Tally {
     rounds: usize,
     open_errors: Vec<String>,
     reader_errors: Vec<String>,
-    /// Opens whose dictionary, right after `Index::open`, lacked a word committed before the open.
-    opens_missing_words: usize,
-    words_missing_at_open: usize,
+    /// Opens whose dictionary, right after `Index::open`, had minted ids without a text (a part it could not open).
+    opens_with_holes: usize,
+    ids_missing_at_open: u64,
     /// Rounds where a committed word was found in no document, at the first search / after a reload.
     rounds_lost_first: usize,
     rounds_lost_after_reload: usize,
@@ -109,14 +111,13 @@ fn reader_round(dir: &Path, tally: &mut Tally) {
         Err(e) => { tally.open_errors.push(e.to_string()); return; }
     };
     let text = opened.schema().get_field("text").unwrap();
-    let held = dictionary_texts(&opened, text);
-    let missing: Vec<&String> = words.iter().filter(|w| !held.contains(*w)).collect();
-    if !missing.is_empty() {
-        tally.opens_missing_words += 1;
-        tally.words_missing_at_open += missing.len();
+    let (minted, missing) = dictionary_holes(&opened, text);
+    if missing > 0 {
+        tally.opens_with_holes += 1;
+        tally.ids_missing_at_open += missing;
         if tally.examples.len() < 5 {
-            tally.examples.push(format!("round {}: dictionary right after Index::open lacked {} of {} committed words, e.g. {}",
-                tally.rounds, missing.len(), words.len(), missing[0]));
+            tally.examples.push(format!("round {}: dictionary right after Index::open: {missing} of {minted} minted ids without a text; meta {:?}",
+                tally.rounds, opened.sfx_dictionary().map(|d| d.meta().clone())));
         }
     }
     let reader = match opened.reader_builder().reload_policy(ReloadPolicy::Manual).try_into() {
@@ -195,8 +196,8 @@ fn an_index_opened_by_another_process_while_the_writer_folds_finds_every_committ
     eprintln!("rounds: {}", tally.rounds);
     eprintln!("Index::open errors: {} {:?}", tally.open_errors.len(), tally.open_errors.iter().take(3).collect::<Vec<_>>());
     eprintln!("reader errors: {} {:?}", tally.reader_errors.len(), tally.reader_errors.iter().take(3).collect::<Vec<_>>());
-    eprintln!("opens whose dictionary lacked a committed word right after Index::open: {} of {} ({} words in all)",
-        tally.opens_missing_words, tally.rounds, tally.words_missing_at_open);
+    eprintln!("opens whose dictionary had minted ids without a text right after Index::open: {} of {} ({} ids in all)",
+        tally.opens_with_holes, tally.rounds, tally.ids_missing_at_open);
     eprintln!("rounds where a committed word was found nowhere: {} at the first search, {} after reload",
         tally.rounds_lost_first, tally.rounds_lost_after_reload);
     eprintln!("words searched: {}, lost at the first search: {}, lost after reload: {}",
