@@ -118,7 +118,10 @@ impl SegmentUpdaterShared {
             // 2026: a reload between a commit's swap and this write reopened the dictionary without the new pairs; a
             // worker of a dropped writer, past the drop's wait, minted a word in the next writer's dictionary). In
             // every build: a word lost is refused, with an error, never written in silence.
-            self.check_new_segments_have_their_texts(&committed_segment_metas)?;
+            // `LUCIVY_TEST_SKIP_TEXT_CHECK=1`: for the measure of its cost only (tests/bench_text_check.rs).
+            if std::env::var("LUCIVY_TEST_SKIP_TEXT_CHECK").as_deref() != Ok("1") {
+                self.check_new_segments_have_their_texts(&committed_segment_metas)?;
+            }
             let index_meta = IndexMeta {
                 index_settings: index.settings().clone(),
                 segments: committed_segment_metas,
