@@ -595,9 +595,11 @@ impl LucivyHandle {
     }
 
     /// `wait_dictionary_fold`, bounded (24 December 2026): a search waits for the fold at most
-    /// `LUCIVY_DICT_WAIT_MS` milliseconds (30 000 by default), then gets an error that says the fold it waited for
-    /// still runs — never a wait without end. (An environment variable, as `LUCIVY_DICT_WAIT`: a field of the
-    /// stored config would be refused by an older lucivy that reads it.)
+    /// `LUCIVY_DICT_WAIT_MS` milliseconds (30 000 by default), never without end. Past the bound it answers without
+    /// the fold, walking the pending pairs as with `dictionary_wait: false` — the same documents, more slowly — and
+    /// the first search to pass it says so in the log, once per fold. (An environment variable, as
+    /// `LUCIVY_DICT_WAIT`: a field of the stored config would be refused by an older lucivy that reads it.) A pair
+    /// that cannot be read still fails the search, at its read of the dictionary.
     pub fn try_wait_dictionary_fold(&self) -> Result<(), String> {
         let settings = self.index.settings();
         if settings.sfx_version != ld_lucivy::suffix_fst::dictionary::DICTIONARY_SFX_VERSION
@@ -608,8 +610,14 @@ impl LucivyHandle {
         }
         let bound = std::time::Duration::from_millis(
             std::env::var("LUCIVY_DICT_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000));
-        if self.index.wait_dictionary_fold_for(bound).map_err(|e| e.to_string())? {
-            let _ = self.reader.reload();
+        match self.index.wait_dictionary_fold_for(bound) {
+            Ok(true) => { let _ = self.reader.reload(); }
+            Ok(false) => {}
+            Err(e) => {
+                if self.index.dictionary_fold().first_to_pass_the_wait_bound() {
+                    eprintln!("[lucivy] {e}; the searches answer meanwhile over the pending pairs, the same documents, more slowly");
+                }
+            }
         }
         Ok(())
     }
