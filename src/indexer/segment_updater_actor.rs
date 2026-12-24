@@ -242,9 +242,13 @@ impl SegmentUpdaterState {
             eprintln!("{}", dag_result.display_summary());
         }
 
-        // The meta.json is written: the dictionary pairs it no longer names
-        // are consumed.
-        super::dictionary_commit::delete_consumed_pairs(&self.shared)?;
+        // The meta.json is written: the commit is done (24 December 2026, review of `58a8de5`, G1). What follows —
+        // the pairs it no longer names deleted, the merges of the policy — is said in the log when it fails, and never
+        // makes the commit answer a failure: its documents are written.
+        if let Err(e) = super::dictionary_commit::delete_consumed_pairs(&self.shared) {
+            warn!("commit {opstamp}: meta.json written, the consumed pairs not deleted this time: {e}");
+            eprintln!("[segment_updater] commit {opstamp}: meta.json written, the consumed pairs not deleted this time: {e}");
+        }
 
         self.shared.event_bus.emit(IndexEvent::CommitCompleted {
             opstamp,
@@ -252,7 +256,10 @@ impl SegmentUpdaterState {
         });
 
         if let Some(self_ref) = self_ref {
-            self.policy_merges(opstamp, None, self_ref)?;
+            if let Err(e) = self.policy_merges(opstamp, None, self_ref) {
+                warn!("commit {opstamp}: meta.json written, the merges of the policy not started: {e}");
+                eprintln!("[segment_updater] commit {opstamp}: meta.json written, the merges of the policy not started: {e}");
+            }
         }
 
         Ok(opstamp)
@@ -647,10 +654,14 @@ pub(crate) fn create_segment_updater_actor(
                 .get::<crate::actor::mailbox::ActorRef<crate::actor::envelope::Envelope>>()
                 .cloned();
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
+            su.shared.committed_meta.store(false, std::sync::atomic::Ordering::Release);
             su.shared.in_commit.store(true, std::sync::atomic::Ordering::Release);
             let result = su.handle_commit(msg.opstamp, msg.payload, self_ref);
             su.shared.in_commit.store(false, std::sync::atomic::Ordering::Release);
-            su.shared.commit_refused.store(result.is_err(), std::sync::atomic::Ordering::Release);
+            // Refused only when its meta.json was not written: save_metas lowers the flag as it writes (G1).
+            if result.is_err() && !su.shared.committed_meta.load(std::sync::atomic::Ordering::Acquire) {
+                su.shared.commit_refused.store(true, std::sync::atomic::Ordering::Release);
+            }
             if let Some(reply) = reply {
                 match result {
                     Ok(opstamp) => reply.send(SuOpsReply { opstamp }),
