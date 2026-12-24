@@ -57,7 +57,8 @@ fn the_cost_of_the_text_check_on_a_large_indexing() {
     let mut lines = Vec::new();
     for round in 0..3 {
         for with in [true, false] {
-            if with { std::env::remove_var("LUCIVY_TEST_SKIP_TEXT_CHECK"); } else { std::env::set_var("LUCIVY_TEST_SKIP_TEXT_CHECK", "1"); }
+            // Edition 2024: the environment is changed by one thread only, before each run.
+            if with { unsafe { std::env::remove_var("LUCIVY_TEST_SKIP_TEXT_CHECK") } } else { unsafe { std::env::set_var("LUCIVY_TEST_SKIP_TEXT_CHECK", "1") } }
             let (total, each) = one_run(docs, commits);
             let commit_sum: Duration = each.iter().sum();
             let line = format!("round {round} {}: total {:.3} s, commits {:.3} s, {:.2} ms per commit ({docs} documents, {commits} commits)",
@@ -67,7 +68,7 @@ fn the_cost_of_the_text_check_on_a_large_indexing() {
             lines.push((with, total, commit_sum));
         }
     }
-    std::env::remove_var("LUCIVY_TEST_SKIP_TEXT_CHECK");
+    unsafe { std::env::remove_var("LUCIVY_TEST_SKIP_TEXT_CHECK") };
     let mean = |with: bool, pick: fn(&(bool, Duration, Duration)) -> Duration| -> f64 {
         let v: Vec<f64> = lines.iter().filter(|l| l.0 == with).map(|l| pick(l).as_secs_f64()).collect();
         v.iter().sum::<f64>() / v.len() as f64
