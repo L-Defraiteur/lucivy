@@ -3,7 +3,8 @@
 *Ouvert le 24 décembre 2026, après trois abandons d'un témoin de charge (recherches et commits ensemble), lus dans
 leurs cœurs.*
 
-**État** : ouvert ; correction en cours sur la branche `fix/a-result-keeps-its-view` (et `-4.6`, `-4.7`).
+**État** : corrigé sur les branches `fix/a-result-keeps-its-view` (ligne principale), `fix/a-result-keeps-its-view-4.6` et
+`fix/a-result-keeps-its-view-4.7`, avec les passes ci-dessous.
 
 ## Le défaut
 
@@ -83,7 +84,23 @@ Relevé dans le code, ligne principale (les numéros bougent d'une ligne à l'au
 - Des tests lisent leurs résultats avec `shard.reader.searcher()` (`test_highlight_cap.rs`, `test_federated_search.rs`,
   `test_sfx_v3_*`, tests de `handle.rs`) : justes tant qu'ils ne commitent pas entre deux, mais le même motif.
 
-## Ce qui est proposé
+## Ce qui est corrigé
+
+Les endroits 1 à 6 et 8 à 12 ci-dessus lisent maintenant le résultat dans sa vue :
+
+- `ShardedSearchResult` porte `view: Option<Searcher>` (champ public ajouté : une construction littérale par un
+  appelant doit l'ajouter, `None` pour l'ancien comportement) ;
+- `execute_weight_on_shard` rend sa vue avec ses adresses, `ShardMsg::Search` la porte, `SearchShardNode` la colle à
+  chaque résultat, `MergeResultsNode` et la passe par lots (`ScoredEntry`) la gardent ;
+- `ShardedHandle::view_of` et `ShardedHandle::segment_id_of` (nouveaux, publics) ; une adresse hors de la vue (segment
+  ou document) est une erreur qui le dit, jamais une panique ;
+- `node_ids_of`, `fetch_docs` (regroupé par shard, vue et segment), `search_with_docs`, la passe de réparation et les
+  cinq liaisons passent par eux ;
+- `Searcher::doc` vérifie le numéro de segment.
+
+Non corrigés : l'endroit 7 (`LucivyHandle::search`, un shard seul, sans appelant hors des tests) et les voisins.
+
+## Ce qui était proposé
 
 - **Un résultat garde la vue où il a été trouvé** : `ShardedSearchResult` porte le `Searcher` du shard
   (`view: Option<Searcher>`, un `Arc` partagé par tous les résultats d'un shard dans une même recherche). L'acteur rend
@@ -107,7 +124,72 @@ une panique ou de mauvais identifiants, à chaque tour. Après : les bons identi
 
 ## Le coût mesuré
 
-*(à remplir avec la mesure)*
+`what_a_kept_view_holds_after_a_merge_and_gives_back_when_its_results_go` (`test_result_keeps_its_view.rs`, mesure
+imprimée), le 24 décembre 2026, sur les trois lignes, avec les mêmes chiffres :
+
+- **un résultat** pèse 32 octets au lieu de 24 (`size_of::<ShardedSearchResult>()`). La vue est un `Arc` partagé par
+  les résultats d'un shard dans une même recherche, donc il n'y a pas de copie ;
+- **les segments retenus** : 8 000 documents en 9 segments, fusionnés en 1 (`compact`) pendant que 10 résultats vivent.
+  Les 117 fichiers des segments remplacés sont effacés du répertoire comme avant, mais ils restent projetés en mémoire,
+  soit **2,58 Mo** (2 580 480 octets sur la ligne principale, 2 584 576 sur 4.6 et 4.7). Quand les résultats partent,
+  il en reste 0. Sans la correction, il en reste 0 tout de suite, et les résultats lus après la fusion sont faux.
+
+La place retenue est celle des segments de la vue, soit au plus la taille de l'index au moment de la recherche, tant
+qu'un résultat vit. Une recherche longue, ou des résultats gardés longtemps par un appelant, retardent d'autant le
+moment où le disque rend la place d'une fusion. Sur un répertoire paresseux (en mémoire ou par blocs), un segment
+effacé par le ramasse-miettes pendant qu'un résultat vit n'a pas été éprouvé ici.
+
+## Le rouge et le vert
+
+Les deux témoins sont :
+
+- `a_result_is_read_in_its_own_view_after_a_merge_reloads_the_reader` (`test_result_keeps_its_view.rs`), où la fusion
+  se fait à la main entre deux appels ;
+- `a_result_is_read_in_its_own_view_when_the_reader_reloads_at_the_door` (`test_failpoints.rs`), où la fusion se fait à
+  la porte, dans l'appel.
+
+Avant la correction, ils sont rouges à chaque tour, sur les trois lignes :
+
+- deux segments (Spread) : `node_ids_of`, `fetch_docs` et `search_with_docs` paniquent avec « index out of bounds: the
+  len is 1 but the index is 1 », à `src/core/searcher.rs:139` (`segment_reader`) ou `:89` (`doc`) ;
+- un segment renuméroté (Shifted) : ils lisent **en silence le document voisin**, et `search_with_docs` le rend sans
+  surlignage.
+
+Après la correction, les dix cas lisent les bons documents, avec leurs surlignages.
+
+## La garde du témoin de charge
+
+`searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze` attend maintenant ses fils un par un. Il
+dit « a thread panicked: <fil> panicked: <message> » pour un fil qui a paniqué. Il ne s'arrête par `abort()` que pour un
+fil encore pris dans une opération 120 s après l'arrêt : c'est un fil gelé, et le témoin le nomme avec la durée de son
+opération et le graphe d'attente. Ce délai est bien au-delà des 30 s de `LUCIVY_DICT_WAIT_MS`. Un fil qui finit
+seulement en retard est dit « slow, not frozen ».
+
+Une porte `stress::after_a_search`, éteinte sauf si `FAILPOINTS` l'arme, fait paniquer un chercheur après sa cinquième
+recherche :
+
+- **avec l'ancienne garde**, on a « did not end within 30 s of the stop », puis `SIGABRT`, sans le message de la
+  panique ;
+- **avec la nouvelle**, on a « a thread panicked: searcher 1 panicked: a searcher falls after its fifth search », sans
+  `abort`.
+
+C'est vu sur les trois lignes. Sans porte, le témoin passe sur 60 s, avant comme après la correction : en 60 s, la
+course ne sort pas.
+
+## Les autres passes (24 décembre 2026)
+
+Sur les trois lignes :
+
+- suite `test_failpoints` entière : verte ;
+- `lucivy-core` entier, sans son banc de vitesse : aucun échec hors des 11 tests à corpus. Ceux-là sont
+  **sautés**, pas verts : rejoués avec `LUCIVY_CORPUS_ABSENT_OK=1` comme en CI, ils disent « skipped, nothing is
+  checked » (corpus absents de la machine de la passe) ;
+- clippy `+1.100.0`, les deux commandes de `ci.yml` : vert ;
+- les cinq liaisons (`lucivy_fts/rust`, `bindings/cpp`, `python`, `nodejs`, `emscripten`), vérifiées une par une
+  (`cargo check --lib`) : vert.
+
+`cargo check --workspace --all-targets` tombe sur douze benches, déjà à la base : voir le ticket
+`2026-12-24-douze-benches-ne-compilent-plus`.
 
 ## Ce qui reste à décider
 
