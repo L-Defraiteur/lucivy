@@ -82,6 +82,9 @@ pub struct IndexWriter<D: Document = LucivyDocument> {
     // lifetime of the lock with that of the IndexWriter.
     _directory_lock: Option<DirectoryLock>,
 
+    /// This writer alive on the index: a reload of the index leaves its dictionary alone (`WriterMark`).
+    _writer_mark: crate::suffix_fst::dictionary_fold::WriterMark,
+
     index: Index,
 
     options: IndexWriterOptions,
@@ -338,6 +341,7 @@ impl<D: Document> IndexWriter<D> {
 
         Ok(Self {
             _directory_lock: Some(directory_lock),
+            _writer_mark: crate::suffix_fst::dictionary_fold::WriterMark::new(index.dictionary_fold().clone()),
             options: options.clone(),
             index: index.clone(),
             worker_pool,

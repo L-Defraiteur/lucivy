@@ -32,12 +32,46 @@ pub struct DictionaryFold {
     /// pending pairs, the task swapping folded ones in), so the two never
     /// interleave a read-modify-write.
     meta_lock: Mutex<()>,
+    /// The writers alive on the index (`IndexWriter`, `WriterMark`): only a
+    /// writer can hold a dictionary ahead of the disk. Read and changed under
+    /// the meta lock.
+    writers: std::sync::atomic::AtomicUsize,
+}
+
+/// **A writer alive on an index** (24 December 2026): made by `IndexWriter::new`, dropped with the writer. While one
+/// lives, a reload never touches the dictionary (the writer's is ahead of the disk or equal to it); with none, a
+/// reload always takes the dictionary of the disk.
+pub struct WriterMark {
+    fold: std::sync::Arc<DictionaryFold>,
+}
+
+impl WriterMark {
+    /// Mark a writer alive on `fold`'s index, under the meta lock.
+    pub fn new(fold: std::sync::Arc<DictionaryFold>) -> Self {
+        {
+            let _meta_lock = fold.lock_meta();
+            fold.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self { fold }
+    }
+}
+
+impl Drop for WriterMark {
+    fn drop(&mut self) {
+        let _meta_lock = self.fold.lock_meta();
+        self.fold.writers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl DictionaryFold {
     /// Take the meta lock (see the field).
     pub fn lock_meta(&self) -> std::sync::MutexGuard<'_, ()> {
         self.meta_lock.lock().unwrap()
+    }
+
+    /// Whether a writer lives on the index (`WriterMark`). Read it under the meta lock to act on it.
+    pub fn writer_alive(&self) -> bool {
+        self.writers.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// Claim the single fold slot; false when a fold already runs.
