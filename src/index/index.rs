@@ -564,6 +564,14 @@ impl Index {
         self.dictionary_fold.wait()
     }
 
+    /// `wait_dictionary_fold`, for `bound` at most (24 December 2026): past it, an error that says the fold waited
+    /// for still runs, instead of a wait without end.
+    pub fn wait_dictionary_fold_for(&self, bound: std::time::Duration) -> crate::Result<bool> {
+        self.dictionary_fold.wait_for(bound).ok_or_else(|| LucivyError::SystemError(format!(
+            "the dictionary fold of this index still runs after {bound:?}: a search waits for it at most that long \
+             (LUCIVY_DICT_WAIT_MS); dictionary_wait: false searches without waiting")))
+    }
+
     /// The slot the live dictionary sits in, for a collector that must see
     /// the generation current at each lookup, not the one current when it
     /// started (a commit swaps generations while segments are being written).
