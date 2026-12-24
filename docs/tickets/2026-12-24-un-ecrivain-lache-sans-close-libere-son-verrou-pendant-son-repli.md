@@ -2,7 +2,11 @@
 
 *Ouvert le 24 décembre 2026, à la relecture des corrections du dictionnaire de shard.*
 
-**État** : ouvert.
+**État** : **fermé** le 24 décembre 2026.
+- Le `Drop` d'`IndexWriter` attend la fin du repli dans la même borne que ses ouvriers (`IndexWriterOptions::drop_wait`,
+  `DictionaryFold::wait_idle_for`).
+- Au-delà de cette borne, il le dit dans le journal et rend le verrou.
+- Dans un même processus, un numéro de génération déjà écrit n'est jamais repris (`first_free_generation`).
 
 ## Le défaut
 
