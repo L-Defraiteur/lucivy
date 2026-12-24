@@ -47,6 +47,13 @@ fn parse_metas(meta_data: Vec<u8>, inventory: &SegmentMetaInventory) -> crate::R
         .map_err(From::from)
 }
 
+/// The error of a dictionary whose parts named by the meta are gone, even after the meta was read again.
+fn missing_parts_error(missing: &[String]) -> LucivyError {
+    LucivyError::SystemError(format!(
+        "the shard dictionary named by meta.json cannot be opened: {} not found, even after reading meta.json again",
+        missing.join(", ")))
+}
+
 fn load_metas(
     directory: &dyn Directory,
     inventory: &SegmentMetaInventory,
@@ -471,12 +478,28 @@ impl Index {
     /// new dictionary, with no shared state of the former one (its pending table, its next ids, its caches), as an
     /// opening of the index would make it.
     pub fn reload_sfx_dictionary(&self) -> crate::Result<()> {
-        let metas = self.load_metas()?;
-        let dictionary = match &metas.sfx_dictionary {
-            Some(d) => Some(Arc::new(SfxDictionary::open_with(self.directory(), d, None, LookupCacheBounds::from_settings(&metas.index_settings)))),
-            None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
-                Some(Arc::new(SfxDictionary::empty_with(LookupCacheBounds::from_settings(&metas.index_settings)))),
-            None => None,
+        let fold = self.dictionary_fold.clone();
+        let _meta_lock = fold.lock_meta();
+        // A part the meta names and the disk lacks: the meta is read once more (a writer elsewhere replaced it).
+        let mut attempt = 0;
+        let dictionary = loop {
+            let metas = load_metas(self.directory(), &self.inventory)?;
+            let bounds = LookupCacheBounds::from_settings(&metas.index_settings);
+            match &metas.sfx_dictionary {
+                Some(d) => {
+                    let opened = SfxDictionary::open_with(self.directory(), d, None, bounds);
+                    if opened.missing_parts().is_empty() {
+                        break Some(Arc::new(opened));
+                    }
+                    attempt += 1;
+                    if attempt == 2 {
+                        return Err(missing_parts_error(opened.missing_parts()));
+                    }
+                }
+                None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
+                    break Some(Arc::new(SfxDictionary::empty_with(bounds))),
+                None => break None,
+            }
         };
         self.set_sfx_dictionary(dictionary);
         Ok(())
@@ -502,24 +525,31 @@ impl Index {
         *self.sfx_dictionary.write().unwrap() = dictionary;
     }
 
-    /// Open the generation `metas` names if it is not the one held: a reader
-    /// reloading after another process's commit, or after a delta.
-    fn refresh_sfx_dictionary(&self, metas: &IndexMeta) {
-        let Some(wanted) = metas.sfx_dictionary.as_ref() else { return };
+    /// Open the dictionary `metas` names, the rule of 24 December 2026 (review of `8d635a9`): **only a writer can be
+    /// ahead of the disk**. A writer alive on this index (`WriterMark`): a reload never touches its dictionary — a
+    /// commit swapped in its new pairs before its `meta.json`, a fold its generation, and the meta read may be older.
+    /// No writer: the dictionary is always the one the disk names, opened with no state carried from the former (its
+    /// counter, its pending table), whether the disk moved on, or back. The check and the swap are made under the
+    /// meta lock, so that a reload that read the meta before a writer was made does not put back an older dictionary.
+    /// A part `metas` names and the directory no longer has leaves the held dictionary in place and comes back as
+    /// `Err` (`missing_parts`): the caller reads the meta again.
+    fn refresh_sfx_dictionary(&self, metas: &IndexMeta) -> Result<(), Vec<String>> {
+        let Some(wanted) = metas.sfx_dictionary.as_ref() else { return Ok(()) };
+        let fold = self.dictionary_fold.clone();
+        let _meta_lock = fold.lock_meta();
+        if fold.writer_alive() {
+            return Ok(());
+        }
         let held = self.sfx_dictionary();
-        if held.as_ref().is_some_and(|d| d.same_parts(wanted)) {
-            return;
+        if held.as_ref().is_some_and(|d| d.meta() == wanted) {
+            return Ok(());
         }
-        // The held dictionary is ahead of the disk: a background fold swapped
-        // it (its `next_generation` moved on) and the updater has not
-        // rewritten `meta.json` yet. Reopening from that older meta would
-        // look for the pairs the fold consumed — deleted a moment later —
-        // and serve a dictionary with no texts (measured: one search in
-        // three on a RAM shard store answered nothing). Keep what we hold.
-        if held.as_ref().is_some_and(|d| d.meta().next_generation > wanted.next_generation) {
-            return;
+        let opened = SfxDictionary::open_with(&self.directory, wanted, None, LookupCacheBounds::from_settings(&self.settings));
+        if !opened.missing_parts().is_empty() {
+            return Err(opened.missing_parts().to_vec());
         }
-        self.set_sfx_dictionary(Some(Arc::new(SfxDictionary::open_with(&self.directory, wanted, held.as_deref(), LookupCacheBounds::from_settings(&self.settings)))));
+        self.set_sfx_dictionary(Some(Arc::new(opened)));
+        Ok(())
     }
 
     /// The state of the shard dictionary's background fold.
@@ -532,6 +562,14 @@ impl Index {
     /// should reload to see the folded parts instead of the pairs.
     pub fn wait_dictionary_fold(&self) -> bool {
         self.dictionary_fold.wait()
+    }
+
+    /// `wait_dictionary_fold`, for `bound` at most (24 December 2026): past it, an error that says the fold waited
+    /// for still runs, instead of a wait without end.
+    pub fn wait_dictionary_fold_for(&self, bound: std::time::Duration) -> crate::Result<bool> {
+        self.dictionary_fold.wait_for(bound).ok_or_else(|| LucivyError::SystemError(format!(
+            "the dictionary fold of this index still runs after {bound:?}: a search waits for it at most that long \
+             (LUCIVY_DICT_WAIT_MS); dictionary_wait: false searches without waiting")))
     }
 
     /// The slot the live dictionary sits in, for a collector that must see
@@ -657,17 +695,48 @@ impl Index {
     pub fn open<T: Into<Box<dyn Directory>>>(directory: T) -> crate::Result<Index> {
         let directory = directory.into();
         let directory = ManagedDirectory::wrap(directory)?;
-        let inventory = SegmentMetaInventory::default();
-        let metas = load_metas(&directory, &inventory)?;
-        let index = Index::open_from_metas(directory, &metas, inventory);
-        Ok(index)
+        // Read outside the meta lock: a writer may consume and delete a pair the meta read names before the
+        // dictionary opens it. Gone, it is read once more from the meta written since; still gone, an error names it.
+        let mut attempt = 0;
+        loop {
+            let inventory = SegmentMetaInventory::default();
+            let metas = load_metas(&directory, &inventory)?;
+            // Test door: what happens between reading `meta.json` and opening the shard dictionary it names.
+            crate::fail_point!("Index::open#before_dictionary");
+            let index = Index::open_from_metas(directory.clone(), &metas, inventory);
+            let missing = index.sfx_dictionary().map(|d| d.missing_parts().to_vec()).unwrap_or_default();
+            if missing.is_empty() {
+                return Ok(index);
+            }
+            attempt += 1;
+            if attempt == 2 {
+                return Err(missing_parts_error(&missing));
+            }
+        }
     }
 
     /// Reads the index meta file from the directory.
     pub fn load_metas(&self) -> crate::Result<IndexMeta> {
         let metas = load_metas(self.directory(), &self.inventory)?;
-        self.refresh_sfx_dictionary(&metas);
+        // Test door: what happens between reading `meta.json` and opening the shard dictionary it names — on a reload,
+        // `open_segment_readers` holds the meta lock across both.
+        crate::fail_point!("Index::load_metas#before_dictionary");
+        if self.refresh_sfx_dictionary(&metas).is_ok() {
+            // Test door: the dictionary of the meta read is refreshed (a witness signals it, then lets a held commit go).
+            crate::fail_point!("Index::load_metas#after_dictionary");
+            return Ok(metas);
+        }
+        // A part the meta named is gone: a writer that does not wait for the meta lock (an older lucivy, in another
+        // process) consumed and deleted it since. The meta written since names what replaced it; read it once more.
+        let metas = load_metas(self.directory(), &self.inventory)?;
+        self.refresh_sfx_dictionary(&metas).map_err(|missing| missing_parts_error(&missing))?;
         Ok(metas)
+    }
+
+    /// `meta.json` as it is on disk, the dictionary left as it is: for a caller that must not fail on a dictionary
+    /// part gone (the collection's list of living files).
+    pub(crate) fn read_metas(&self) -> crate::Result<IndexMeta> {
+        load_metas(self.directory(), &self.inventory)
     }
 
     /// Parse a `meta.json` payload against this index's segment inventory.

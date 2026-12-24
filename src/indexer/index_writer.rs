@@ -69,6 +69,11 @@ pub struct IndexWriterOptions {
     /// Defines the number of merger threads to use.
     #[allow(dead_code)]
     num_merge_threads: usize,
+    #[builder(default = std::time::Duration::from_secs(5))]
+    /// How long the drop of the writer waits for its workers to stop (24 December 2026): a worker still indexing
+    /// would mint words in the dictionary of the next writer. Past it, the drop says so (`log::warn!`, with the
+    /// workers still alive) and returns: a host that drops a writer at its shutdown never freezes there.
+    drop_wait: std::time::Duration,
 }
 
 /// `IndexWriter` is the user entry-point to add document to an index.
@@ -81,6 +86,9 @@ pub struct IndexWriter<D: Document = LucivyDocument> {
     // the lock is just used to bind the
     // lifetime of the lock with that of the IndexWriter.
     _directory_lock: Option<DirectoryLock>,
+
+    /// This writer alive on the index: a reload of the index leaves its dictionary alone (`WriterMark`).
+    _writer_mark: crate::suffix_fst::dictionary_fold::WriterMark,
 
     index: Index,
 
@@ -307,6 +315,19 @@ impl<D: Document> IndexWriter<D> {
 
         let delete_queue = DeleteQueue::default();
 
+        // **A new writer starts from the disk** (24 December 2026, review of `8d635a9`): the fold of a former writer
+        // ends, then the dictionary is opened afresh from `meta.json`. Kept, the former state misled the new writer:
+        // a word a dropped writer minted came back as minted already and nobody wrote its text; a handle behind the
+        // disk gave again the ids another writer had given.
+        // The writer is marked alive first (review of `fc11146`, E1): a search that read the meta of before and opens
+        // its dictionary while this writer starts then leaves the dictionary alone, instead of putting back the one it
+        // read, which the next commit would write.
+        let writer_mark = crate::suffix_fst::dictionary_fold::WriterMark::new(index.dictionary_fold().clone());
+        index.dictionary_fold().wait_idle();
+        // A write of meta.json a former fold asked for will not come: its updater is gone.
+        index.dictionary_fold().persisted();
+        index.reload_sfx_dictionary()?;
+
         let current_opstamp = index.load_metas()?.opstamp;
 
         let stamper = Stamper::new(current_opstamp);
@@ -336,8 +357,13 @@ impl<D: Document> IndexWriter<D> {
             },
         );
 
+        // Test door: what happens between the new writer's dictionary opened from the disk, its last read of
+        // meta.json, its actor and its workers made, and the writer handed out.
+        crate::fail_point!("IndexWriter::new#after_dictionary");
+
         Ok(Self {
             _directory_lock: Some(directory_lock),
+            _writer_mark: writer_mark,
             options: options.clone(),
             index: index.clone(),
             worker_pool,
@@ -538,8 +564,12 @@ impl<D: Document> IndexWriter<D> {
             let _ = scheduler.wait(rx, "rollback_flush");
         }
 
-        // Now all workers are idle. Kill the segment updater.
+        // Now all workers are idle. Kill the segment updater first (24 December 2026, review of `8d635a9`): a fold
+        // still running then finds no updater to write its meta.json — written, it named the segments a failed commit
+        // had marked committed in RAM, and the rollback committed what it undid. Then wait for the fold alone; the
+        // new writer below opens the dictionary afresh from the meta on disk.
         self.segment_updater.kill();
+        self.index.dictionary_fold().wait_idle();
 
         // take the directory lock to create a new index_writer.
         let directory_lock = self
@@ -909,6 +939,43 @@ impl<D: Document> Drop for IndexWriter<D> {
         self.segment_updater.kill();
         // Shutdown all workers via pool broadcast.
         let _ = self.worker_pool.broadcast(|| IndexerShutdownMsg.into_envelope());
+        // And wait for them to stop (24 December 2026, review of `22a6128`): a worker still indexing the documents
+        // of a writer dropped without a commit minted their words in the dictionary a new writer had just opened;
+        // that writer then met them as minted already, and nobody wrote their texts. The wait is bounded
+        // (`IndexWriterOptions::drop_wait`): past it, the drop says how many workers still run and returns, and the
+        // check of `save_metas` refuses a commit whose segments cite an id without a text. Never inside an actor
+        // handler, where a wait is refused.
+        if !luciole::scheduler::in_actor_handler() && !self.worker_pool.is_empty() {
+            let workers: Vec<_> = (0..self.worker_pool.len()).map(|i| self.worker_pool.worker(i).clone()).collect();
+            let total = workers.len();
+            let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let counter = stopped.clone();
+            let spawned = std::thread::Builder::new().name("lucivy-drop-writer".into()).spawn(move || {
+                let scheduler = crate::actor::scheduler::global_scheduler();
+                for worker in workers {
+                    let _ = worker.wait_stopped(scheduler, "drop_index_writer");
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = done_tx.send(());
+            });
+            if spawned.is_ok() && done_rx.recv_timeout(self.options.drop_wait).is_err() {
+                let alive = total - stopped.load(std::sync::atomic::Ordering::SeqCst);
+                warn!("IndexWriter dropped: {alive} of {total} worker(s) still running after {:?}; the drop returns \
+                       without them", self.options.drop_wait);
+                eprintln!("[index_writer] dropped: {alive} of {total} worker(s) still running after {:?}; the drop \
+                           returns without them", self.options.drop_wait);
+            }
+        }
+        // The fold of the dictionary this writer started ends too before its lock is released (24 December 2026): a
+        // writer of another process that took the lock meanwhile would write the generation number the fold is
+        // writing. Within the same bound; past it, the drop says so and returns.
+        if !luciole::scheduler::in_actor_handler() && !self.index.dictionary_fold().wait_idle_for(self.options.drop_wait) {
+            warn!("IndexWriter dropped: the dictionary fold still runs after {:?}; the lock is released without it",
+                self.options.drop_wait);
+            eprintln!("[index_writer] dropped: the dictionary fold still runs after {:?}; the lock is released without it",
+                self.options.drop_wait);
+        }
     }
 }
 

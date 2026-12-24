@@ -32,12 +32,94 @@ pub struct DictionaryFold {
     /// pending pairs, the task swapping folded ones in), so the two never
     /// interleave a read-modify-write.
     meta_lock: Mutex<()>,
+    /// The writers alive on the index (`IndexWriter`, `WriterMark`): only a
+    /// writer can hold a dictionary ahead of the disk. Read and changed under
+    /// the meta lock.
+    writers: std::sync::atomic::AtomicUsize,
+    /// A search passed its bound waiting for the running fold and said so (once per fold; cleared by `finish`).
+    wait_bound_said: std::sync::atomic::AtomicBool,
+    /// The first generation number no fold or compaction of this index has written yet, in this process (24 December
+    /// 2026, review of `fc11146`, E3): a number is never written twice, even when a rollback or a revert takes the
+    /// meta's `next_generation` back below it — the former files would still be mapped under the same name.
+    generation_floor: std::sync::atomic::AtomicU64,
+}
+
+/// **The fold slot, released whatever happens** (24 December 2026). Made once `DictionaryFold::begin` succeeded:
+/// its drop calls `finish`, after a panic of the fold too, and `persisted` unless the write of `meta.json` the fold
+/// asked for was handed to the updater (`sent`). Without it, a fold that panicked left `in_flight` set for good, and
+/// every search of the index waited in `DictionaryFold::wait`.
+pub struct FoldSlot {
+    fold: std::sync::Arc<DictionaryFold>,
+    sent: bool,
+}
+
+impl FoldSlot {
+    /// The slot `fold.begin()` just claimed.
+    pub fn claimed(fold: std::sync::Arc<DictionaryFold>) -> Self {
+        Self { fold, sent: false }
+    }
+
+    /// The write of `meta.json` is handed to the updater, which calls `persisted` itself.
+    pub fn persist_sent(&mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for FoldSlot {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.fold.persisted();
+        }
+        self.fold.finish();
+    }
+}
+
+/// **A writer alive on an index** (24 December 2026): made by `IndexWriter::new`, dropped with the writer. While one
+/// lives, a reload never touches the dictionary (the writer's is ahead of the disk or equal to it); with none, a
+/// reload always takes the dictionary of the disk.
+pub struct WriterMark {
+    fold: std::sync::Arc<DictionaryFold>,
+}
+
+impl WriterMark {
+    /// Mark a writer alive on `fold`'s index, under the meta lock.
+    pub fn new(fold: std::sync::Arc<DictionaryFold>) -> Self {
+        {
+            let _meta_lock = fold.lock_meta();
+            fold.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self { fold }
+    }
+}
+
+impl Drop for WriterMark {
+    fn drop(&mut self) {
+        let _meta_lock = self.fold.lock_meta();
+        self.fold.writers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl DictionaryFold {
     /// Take the meta lock (see the field).
     pub fn lock_meta(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.meta_lock.lock().unwrap()
+        // The lock guards no data: a holder that panicked leaves nothing half done.
+        self.meta_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The first generation number to write from `from` (the meta's `next_generation`): never one already written in
+    /// this process. Call `served_up_to` as soon as the numbers are taken.
+    pub fn first_free_generation(&self, from: u64) -> u64 {
+        from.max(self.generation_floor.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The numbers below `next` are taken: no later fold writes them.
+    pub fn served_up_to(&self, next: u64) {
+        self.generation_floor.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a writer lives on the index (`WriterMark`). Read it under the meta lock to act on it.
+    pub fn writer_alive(&self) -> bool {
+        self.writers.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// Claim the single fold slot; false when a fold already runs.
@@ -55,8 +137,15 @@ impl DictionaryFold {
         self.inner.lock().unwrap().changed = true;
     }
 
+    /// Whether this is the first search to pass its bound waiting for the running fold: it says so, the next ones do
+    /// not, until the fold ends.
+    pub fn first_to_pass_the_wait_bound(&self) -> bool {
+        !self.wait_bound_said.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Release the fold slot and wake the waiters.
     pub fn finish(&self) {
+        self.wait_bound_said.store(false, std::sync::atomic::Ordering::Release);
         self.inner.lock().unwrap().in_flight = false;
         self.done.notify_all();
     }
@@ -88,6 +177,43 @@ impl DictionaryFold {
         }
         while inner.persist_pending && std::time::Instant::now() < deadline {
             inner = self.done.wait_timeout(inner, std::time::Duration::from_millis(50)).unwrap().0;
+        }
+    }
+
+    /// `wait_idle`, for `bound` at most: whether no fold runs any more.
+    pub fn wait_idle_for(&self, bound: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            inner = self.done.wait_timeout(inner, deadline - now).unwrap().0;
+        }
+        true
+    }
+
+    /// `wait`, for `bound` at most: `None` when a fold still runs past it, else whether the live dictionary changed
+    /// since the last time this returned true (the flag is consumed).
+    pub fn wait_for(&self, bound: std::time::Duration) -> Option<bool> {
+        let deadline = std::time::Instant::now() + bound;
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            inner = self.done.wait_timeout(inner, deadline - now).unwrap().0;
+        }
+        Some(std::mem::take(&mut inner.changed))
+    }
+
+    /// Block while a fold runs, and leave the "changed" flag to the searches.
+    pub fn wait_idle(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            inner = self.done.wait(inner).unwrap();
         }
     }
 

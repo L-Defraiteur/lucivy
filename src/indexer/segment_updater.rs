@@ -80,6 +80,16 @@ pub(crate) struct SegmentUpdaterShared {
     pub(crate) segment_manager: SegmentManager,
     pub(crate) merge_policy: RwLock<Arc<dyn MergePolicy>>,
     pub(crate) killed: AtomicBool,
+    /// The last commit failed (24 December 2026, review of `fc11146`): set at its failure, cleared at the next commit
+    /// that succeeds. While set, no `meta.json` is written outside a commit — a fold, a merge, a compaction — since
+    /// it would name the segments the failed commit marked committed in RAM.
+    pub(crate) commit_refused: AtomicBool,
+    /// A commit is being handled: its own `save_metas` writes, whatever `commit_refused` says.
+    pub(crate) in_commit: AtomicBool,
+    /// The commit being handled wrote its `meta.json` (set by `save_metas`, read by the commit's handler).
+    pub(crate) committed_meta: AtomicBool,
+    /// The damage of a former loss (ids cited without a text, below the meta's `next_ids`) was said once.
+    pub(crate) damage_reported: AtomicBool,
     #[allow(dead_code)]
     pub(crate) stamper: Stamper,
     pub(crate) event_bus: Arc<EventBus<IndexEvent>>,
@@ -90,12 +100,23 @@ pub(crate) struct SegmentUpdaterShared {
 }
 
 impl SegmentUpdaterShared {
+    /// Write `meta.json` from the segments committed in RAM and the live dictionary. Returns whether it wrote:
+    /// nothing is written once the updater is killed, nor outside a commit after a refused one (`commit_refused`), and
+    /// a caller that cleans up after the write (consumed pairs, collection) must then clean nothing (24 December 2026,
+    /// review of `7741633`, F1).
     pub(crate) fn save_metas(
         &self,
         opstamp: Opstamp,
         commit_message: Option<String>,
-    ) -> crate::Result<()> {
-        if self.is_alive() {
+    ) -> crate::Result<bool> {
+        if self.commit_refused.load(Ordering::Acquire) && !self.in_commit.load(Ordering::Acquire) {
+            info!("meta.json not written outside a commit: the last commit failed, and was not followed by one");
+            return Ok(false);
+        }
+        if !self.is_alive() {
+            return Ok(false);
+        }
+        {
             let index = &self.index;
             let directory = index.directory();
             let mut committed_segment_metas = self.segment_manager.committed_segment_metas();
@@ -104,6 +125,19 @@ impl SegmentUpdaterShared {
             // meta.json after a background merge or dictionary fold could
             // reorder them — and a searcher's document addresses with them.
             committed_segment_metas.sort_by_key(|segment_meta| (-(segment_meta.max_doc() as i32), segment_meta.id().uuid_string()));
+            // The segments this meta adds must find every id their `.gmap` cites in the dictionary it names (24 December
+            // 2026: a reload between a commit's swap and this write reopened the dictionary without the new pairs; a
+            // worker of a dropped writer, past the drop's wait, minted a word in the next writer's dictionary). In
+            // every build: a word lost is refused, with an error, never written in silence.
+            // `LUCIVY_TEST_SKIP_TEXT_CHECK=1` turns the check off for the measure of its cost (tests/bench_text_check.rs),
+            // and only in a build with the test doors (`failpoints`): never in a binary shipped.
+            #[cfg(feature = "failpoints")]
+            let skip = std::env::var("LUCIVY_TEST_SKIP_TEXT_CHECK").as_deref() == Ok("1");
+            #[cfg(not(feature = "failpoints"))]
+            let skip = false;
+            if !skip {
+                self.check_new_segments_have_their_texts(&committed_segment_metas)?;
+            }
             let index_meta = IndexMeta {
                 index_settings: index.settings().clone(),
                 segments: committed_segment_metas,
@@ -114,6 +148,82 @@ impl SegmentUpdaterShared {
             };
             save_metas(&index_meta, directory.box_clone().borrow_mut())?;
             self.store_meta(&index_meta);
+        }
+        // A commit that wrote its meta.json is done: whatever failed before is behind it (24 December 2026, G1).
+        if self.in_commit.load(Ordering::Acquire) {
+            self.committed_meta.store(true, Ordering::Release);
+            self.commit_refused.store(false, Ordering::Release);
+        }
+        Ok(true)
+    }
+
+    /// A shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the last meta
+    /// written did not have and whose `.gmap` cites an id no part of the live dictionary holds a text for.
+    ///
+    /// Every such segment is checked whole (24 December 2026). When texts are missing, the `.gmap`s of the segments
+    /// the last meta written names and `segments` no longer does — the sources of the merges since — are read: an id
+    /// one of them already cited without a text is a former loss (an index damaged before this writer), said once in
+    /// the log and let through, so that a damaged index keeps taking commits; any other missing id is refused. The
+    /// sources are taken from the last meta written, never from the merge itself: a merge of a segment a refused
+    /// commit left in RAM must not make its lost word pass for an old one.
+    fn check_new_segments_have_their_texts(&self, segments: &[SegmentMeta]) -> crate::Result<()> {
+        let index = &self.index;
+        if index.settings().sfx_version != crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION {
+            return Ok(());
+        }
+        let Some(dictionary) = index.sfx_dictionary() else { return Ok(()) };
+        let last = self.load_meta();
+        let before: HashSet<SegmentId> = last.segments.iter().map(|m| m.id()).collect();
+        // The `.gmap` file itself, not a `SegmentReader`: this runs in the updater's handler, where opening a reader
+        // may wait on the scheduler.
+        let gmap_ids = |meta: &SegmentMeta, field_id: u32| -> crate::Result<Option<Vec<u32>>> {
+            let segment = index.segment(meta.clone());
+            let Ok(file) = segment.open_read_custom(&format!("{field_id}.gmap")) else { return Ok(None) };
+            let bytes = file.read_bytes()?;
+            Ok(crate::suffix_fst::gmap::GmapReader::open(bytes.as_slice()).map(|g| g.iter().collect()))
+        };
+        let mut former_losses: Option<std::collections::HashMap<u32, HashSet<u32>>> = None;
+        for meta in segments.iter().filter(|m| !before.contains(&m.id())) {
+            for &field_id in meta.sfx_field_ids() {
+                let Some(ids) = gmap_ids(meta, field_id)? else { continue };
+                let texts = dictionary.field(field_id).and_then(|f| f.termtexts_reader());
+                let has_text = |id: u32| texts.as_ref().is_some_and(|t| t.text(id).is_some());
+                let missing: Vec<u32> = ids.iter().copied().filter(|&id| !has_text(id)).collect();
+                if missing.is_empty() {
+                    continue;
+                }
+                // Only now: the ids the sources of the merges since the last meta already cited without a text.
+                if former_losses.is_none() {
+                    let now: HashSet<SegmentId> = segments.iter().map(|m| m.id()).collect();
+                    let mut losses: std::collections::HashMap<u32, HashSet<u32>> = Default::default();
+                    for source in last.segments.iter().filter(|m| !now.contains(&m.id())) {
+                        for &f in source.sfx_field_ids() {
+                            let Some(source_ids) = gmap_ids(source, f)? else { continue };
+                            let source_texts = dictionary.field(f).and_then(|d| d.termtexts_reader());
+                            let entry = losses.entry(f).or_default();
+                            entry.extend(source_ids.into_iter()
+                                .filter(|&id| !source_texts.as_ref().is_some_and(|t| t.text(id).is_some())));
+                        }
+                    }
+                    former_losses = Some(losses);
+                }
+                let old = former_losses.as_ref().and_then(|l| l.get(&field_id));
+                let new_losses = missing.iter().filter(|&&id| !old.is_some_and(|o| o.contains(&id))).count();
+                if new_losses > 0 {
+                    return Err(LucivyError::SystemError(format!(
+                        "meta.json about to name segment {} whose .gmap cites {new_losses} id(s) of field {field_id} that no \
+                         part of the live dictionary {:?} holds a text for: their words would be lost",
+                        meta.id().uuid_string(), dictionary.meta())));
+                }
+                if !self.damage_reported.swap(true, Ordering::AcqRel) {
+                    let line = format!("this index holds {} id(s) of field {field_id} cited without a text, from a loss \
+                        before this writer (segment {}, merged from segments that cited them already): their words answer \
+                        nothing. It keeps serving; to get them back, rebuild the index from its documents",
+                        missing.len(), meta.id().uuid_string());
+                    warn!("{line}");
+                    eprintln!("[dictionary] {line}");
+                }
+            }
         }
         Ok(())
     }
@@ -157,7 +267,9 @@ impl SegmentUpdaterShared {
         // live meta.json names, and any newer one — a commit writes the next
         // generation before it rewrites meta.json, and a GC can land in
         // between. Older generations are garbage.
-        let live_generation = self.index.load_metas().ok()
+        // A dictionary part gone makes `load_metas` fail: read the meta as it is, or the live generation would be
+        // collected with the rest.
+        let live_generation = self.index.load_metas().or_else(|_| self.index.read_metas()).ok()
             .and_then(|m| m.sfx_dictionary.map(|d| (d.generations.clone(), d.files())));
         if let Some((_, dict_files)) = &live_generation {
             files.extend(dict_files.iter().cloned());
@@ -331,6 +443,10 @@ impl SegmentUpdater {
             segment_manager,
             merge_policy: RwLock::new(Arc::new(DefaultMergePolicy::default())),
             killed: AtomicBool::new(false),
+            commit_refused: AtomicBool::new(false),
+            in_commit: AtomicBool::new(false),
+            committed_meta: AtomicBool::new(false),
+            damage_reported: AtomicBool::new(false),
             stamper,
             event_bus: Arc::new(EventBus::new()),
             pending_merge_tasks: std::sync::atomic::AtomicUsize::new(0),

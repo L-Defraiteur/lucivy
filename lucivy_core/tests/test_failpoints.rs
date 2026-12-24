@@ -9,6 +9,30 @@ use lucivy_core::query::SchemaConfig;
 use lucivy_core::sharded_handle::ShardedHandle;
 use std::path::Path;
 
+/// What luciole says waits on what: in the message of a witness that gave up waiting (24 December 2026).
+fn wait_graph() -> String {
+    format!("luciole wait graph:\n{}", luciole::scheduler::dump_wait_graph_text())
+}
+
+/// The release of a door, bounded: 30 s at most, then the door lets go and says what waits on what, so that a witness
+/// fails instead of freezing a pass.
+fn bounded_release(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>) {
+    allow_stacks();
+    if rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+        eprintln!("a door held 30 s lets go: {}", wait_graph());
+    }
+}
+
+/// Let another session of the same user take this process's stacks (`ptrace_scope=1`).
+fn allow_stacks() {
+    #[cfg(target_os = "linux")]
+    {
+        // A stack can be taken by `eu-stack -p` from another session.
+        unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY); }
+    }
+}
+
+
 /// **`maintain` names the segment of a text cited again after its reprieve** (19 November 2026). A
 /// compaction that does not see a segment (the door hides one) puts its texts in reprieve; the next
 /// `maintain` takes them back and says so in its report: shard, field, id and the segment that cites
@@ -225,4 +249,546 @@ fn a_close_after_a_tagged_commit_cut_before_the_root_leaves_the_shard_ahead() {
     index.revert_to(1).unwrap();
     assert_eq!(snap(&index), at_1, "back at 1: the failed document is gone");
     assert_eq!(index.tagged_generations().unwrap(), (vec![1], 1));
+}
+
+/// **A revert while a reader of the same handle reloads leaves the dictionary of the reverted meta** (24 December
+/// 2026, review of `8d635a9`, D4b). `revert_to` writes `meta.json` and reloads the dictionary; a reader of the same
+/// shard that read the meta of before and opens its dictionary afterwards must not put it back. The door
+/// `Index::load_metas#before_dictionary` holds the reader after its read while the revert runs.
+#[test]
+fn a_revert_while_a_reader_of_the_same_handle_reloads_leaves_the_dictionary_of_the_reverted_meta() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-at-the-door";
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("revert-while-reloading");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "aldertwine near the old well" })).unwrap();
+    index.commit_tagged(1).unwrap();
+    index.add_document_json(2, &serde_json::json!({ "content": "fennelroost above the barn" })).unwrap();
+    index.commit_tagged(2).unwrap();
+    let shard = index.shard(0).unwrap();
+    shard.index.dictionary_fold().wait_settled();
+    let nodes = |word: &str| -> Vec<u64> {
+        let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": word })).unwrap();
+        let mut n = index.node_ids_of(&index.search(&q, 100, None).unwrap()).unwrap();
+        n.sort();
+        n
+    };
+
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            bounded_release(&release_rx);
+        }
+    }).unwrap();
+    std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
+        let revert = s.spawn(|| index.revert_to(1));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        revert.join().unwrap().unwrap();
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+
+    let bytes = std::fs::read(dir.path().join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    let held = shard.index.sfx_dictionary().unwrap();
+    eprintln!("after the revert: meta.json names {on_disk:?}; the shard holds {:?}, next ids {:?}", held.meta(), held.next_ids());
+    assert!(held.same_parts(&on_disk) && held.next_ids() == on_disk.next_ids, "the shard holds the dictionary of the reverted meta");
+    assert_eq!(nodes("fennelroost"), Vec::<u64>::new(), "the reverted document is gone");
+    index.add_document_json(3, &serde_json::json!({ "content": "gorsequill on the stile" })).unwrap();
+    index.commit_tagged(3).unwrap();
+    assert_eq!(nodes("gorsequill"), vec![3], "a word written after the revert finds its document only");
+    assert_eq!(nodes("aldertwine"), vec![1], "and the word kept finds its own");
+    index.close().unwrap();
+}
+
+/// Hold, once, the first thread that passes the door `name`, until the returned sender is used.
+fn hold_at(name: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback(name, move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            bounded_release(&release_rx);
+        }
+    }).unwrap();
+    (reached_rx, release_tx)
+}
+
+/// A channel told, once, when a thread passes the door `name` (which never holds it).
+fn signal_at(name: &'static str) -> std::sync::mpsc::Receiver<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback(name, move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            let _ = tx.lock().unwrap().send(());
+        }
+    }).unwrap();
+    rx
+}
+
+/// Ids the live segments of every shard cite in their `.gmap`s and no part of the shard's dictionary holds a text
+/// for: words lost, the chunks included, which a `contains` through the whole forms does not see.
+fn lost_ids(index: &ShardedHandle) -> usize {
+    use ld_lucivy::suffix_fst::gmap::GmapReader;
+    let mut lost = 0;
+    for i in 0..index.num_shards() {
+        let shard = index.shard(i).unwrap();
+        shard.reader.reload().unwrap();
+        let Some(dictionary) = shard.index.sfx_dictionary() else { continue };
+        for segment in shard.reader.searcher().segment_readers() {
+            for field in segment.sfx_fields().collect::<Vec<_>>() {
+                let Some(file) = segment.sfx_index_file("gmap", field) else { continue };
+                let bytes = file.read_bytes().unwrap();
+                let texts = dictionary.field(field.field_id()).and_then(|f| f.termtexts_reader());
+                for id in GmapReader::open(bytes.as_slice()).unwrap().iter() {
+                    if !texts.as_ref().is_some_and(|t| t.text(id).is_some()) {
+                        lost += 1;
+                    }
+                }
+            }
+        }
+    }
+    lost
+}
+
+fn contains_nodes(index: &ShardedHandle, word: &str) -> Vec<u64> {
+    let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": word })).unwrap();
+    let mut n = index.node_ids_of(&index.search(&q, 100, None).unwrap()).unwrap();
+    n.sort();
+    n
+}
+
+/// **A search on the same handle while a commit is between its swap of the dictionary and its `meta.json` loses no
+/// word** (24 December 2026). Every `ShardedHandle::search` reads `meta.json` for its residency (`residency`,
+/// `searchable_segment_metas`, `Index::load_metas`), and so refreshes the dictionary of the shard's `Index` — the
+/// one the commit then writes. The door `commit::after_fold_new_texts` holds the commit (a fold already running: the
+/// slot is held) while a search runs on the same handle; after the commit and a reopen, the word of the commit is
+/// found.
+#[test]
+fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-during-commit");
+    let path = dir.path().to_str().unwrap().to_string();
+    // `dictionary_wait: false`: a search waits for no fold (the slot is held here until the commit is done, and the
+    // fold of a large commit is held at its door) and reaches its read of meta.json at once.
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "dictionary_wait": false })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a heron over the marsh" })).unwrap();
+    index.commit().unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    fold.wait_settled();
+
+    assert!(fold.begin(), "the fold slot is free");
+    let (reached, release) = hold_at("commit::after_fold_new_texts");
+    let refreshed = signal_at("Index::load_metas#after_dictionary");
+    std::thread::scope(|s| {
+        let commit = s.spawn(|| {
+            index.add_document_json(2, &serde_json::json!({ "content": "wickerlume by the sluice gate" })).unwrap();
+            index.commit()
+        });
+        reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit reached the door");
+        // The search runs on its own thread: past its read of meta.json (`residency`), it waits for the shard's actor,
+        // which the held commit occupies. The commit is let go as soon as the search refreshed its dictionary.
+        let search = s.spawn(|| contains_nodes(&index, "heron"));
+        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
+        if timed_out {
+            eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
+            // Let everything end, then fail: the slot this witness holds goes, so that a search waiting for it ends.
+            fold.finish();
+        }
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
+        let during = search.join().unwrap();
+        eprintln!("a search during the held commit: {during:?}");
+    });
+    fail::remove("Index::load_metas#after_dictionary");
+    fail::remove("commit::after_fold_new_texts");
+    fold.finish();
+    let here = contains_nodes(&index, "wickerlume");
+    index.close().unwrap();
+    let reopened = ShardedHandle::open(&path).unwrap();
+    let after = contains_nodes(&reopened, "wickerlume");
+    eprintln!("the word of the commit: {here:?} on the same handle, {after:?} after a reopen");
+    assert_eq!(here, vec![2], "found on the same handle");
+    assert_eq!(after, vec![2], "and after a reopen: not lost on disk");
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_chunks}");
+    assert_eq!(lost_chunks, 0, "no id, a chunk included, cited without a text");
+    reopened.close().unwrap();
+}
+
+/// **A search while a large commit folds in the commit itself loses no word** (24 December 2026). Past
+/// `LUCIVY_DICT_MAX_PENDING` pending pairs (64; 1 here), the commit folds them on its own thread, between
+/// `fold_new_texts` and `save_metas`: the case of a large indexing. The door `fold_once::before_swap` holds that fold
+/// after it wrote its generation, while a search runs on the same handle; after the commit and a reopen, the words
+/// of every pair are found.
+#[test]
+fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
+    let _scenario = fail::FailScenario::setup();
+    std::env::set_var("LUCIVY_DICT_MAX_PENDING", "1");
+    let dir = common::scratch("search-during-commit-fold");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "dictionary_wait": false })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    // The first pair stays pending (no background fold), so that the second commit has two and folds in the commit.
+    assert!(fold.begin(), "the fold slot is free");
+    index.add_document_json(1, &serde_json::json!({ "content": "brackenhollow past the mill" })).unwrap();
+    index.commit().unwrap();
+    fold.finish();
+
+    let (reached, release) = hold_at("fold_once::before_swap");
+    let refreshed = signal_at("Index::load_metas#after_dictionary");
+    std::thread::scope(|s| {
+        let commit = s.spawn(|| {
+            index.add_document_json(2, &serde_json::json!({ "content": "tidewhistle at the harbour mouth" })).unwrap();
+            index.commit()
+        });
+        reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit's fold reached the door");
+        // As above: the search on its own thread, the commit let go once the search refreshed its dictionary.
+        let search = s.spawn(|| contains_nodes(&index, "brackenhollow"));
+        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
+        if timed_out {
+            eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
+        }
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+        let during = search.join().unwrap();
+        eprintln!("a search during the commit's fold: {during:?}");
+        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
+    });
+    fail::remove("Index::load_metas#after_dictionary");
+    fail::remove("fold_once::before_swap");
+    std::env::remove_var("LUCIVY_DICT_MAX_PENDING");
+    let here = (contains_nodes(&index, "brackenhollow"), contains_nodes(&index, "tidewhistle"));
+    index.close().unwrap();
+    let reopened = ShardedHandle::open(&path).unwrap();
+    let after = (contains_nodes(&reopened, "brackenhollow"), contains_nodes(&reopened, "tidewhistle"));
+    eprintln!("the words of the two pairs: {here:?} on the same handle, {after:?} after a reopen");
+    assert_eq!(here, (vec![1], vec![2]), "found on the same handle");
+    assert_eq!(after, (vec![1], vec![2]), "and after a reopen: not lost on disk");
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("ids cited without a text after a reopen: {lost_chunks}");
+    assert_eq!(lost_chunks, 0, "no id, a chunk included, cited without a text");
+    reopened.close().unwrap();
+}
+
+/// **Searches and commits together for a minute, no door, lose no word and never freeze** (24 December 2026). The
+/// rule of the writer takes `lock_meta` at every reload, and every search reloads through `residency`: a search must
+/// never hold it while it waits for a shard's actor, nor a commit while it waits for a search. Three threads search
+/// in a loop while a writer commits in a loop, folding in the commit (`LUCIVY_DICT_MAX_PENDING=2`); the whole ends
+/// within its bound, and every word written is found after a reopen. `LUCIVY_STRESS_SECS` changes the minute.
+#[test]
+fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let _scenario = fail::FailScenario::setup();
+    allow_stacks();
+    std::env::set_var("LUCIVY_DICT_MAX_PENDING", "2");
+    let secs: u64 = std::env::var("LUCIVY_STRESS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let dir = common::scratch("searches-and-commits");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 2 })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    // An invented word per document: four letters of a counter between two fixed syllables, none inside another.
+    let word = |n: u64| -> String {
+        let mut letters = String::new();
+        let mut k = n;
+        for _ in 0..4 { letters.insert(0, (b'a' + (k % 26) as u8) as char); k /= 26; }
+        format!("tor{letters}vin")
+    };
+    let stop = AtomicBool::new(false);
+    let written = AtomicUsize::new(0);
+    let (commits, searches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+    std::thread::scope(|s| {
+        let done = done_tx.clone();
+        let (index, stop, written, commits, word) = (&index, &stop, &written, &commits, &word);
+        s.spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                for _ in 0..5 {
+                    index.add_document_json(n, &serde_json::json!({ "content": format!("{} near the old weir", word(n)) })).unwrap();
+                    n += 1;
+                }
+                index.commit().unwrap();
+                written.store(n as usize, Ordering::SeqCst);
+                commits.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = done.send("writer");
+        });
+        for t in 0..3 {
+            let done = done_tx.clone();
+            let (index, stop, written, searches) = (index, stop, written, &searches);
+            s.spawn(move || {
+                let mut k = t as u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let n = written.load(Ordering::SeqCst) as u64;
+                    if n > 0 {
+                        let _ = contains_nodes(index, &word(k % n));
+                        searches.fetch_add(1, Ordering::SeqCst);
+                        k += 7;
+                    }
+                }
+                let _ = done.send("searcher");
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        stop.store(true, Ordering::SeqCst);
+        for _ in 0..4 {
+            if done_rx.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+                // A panic here would wait for the frozen threads at the end of the scope: say who waits on whom, stop.
+                eprintln!("searches and commits did not end within 30 s of the stop: {}", wait_graph());
+                std::process::abort();
+            }
+        }
+    });
+    std::env::remove_var("LUCIVY_DICT_MAX_PENDING");
+    let total = written.load(Ordering::SeqCst) as u64;
+    index.close().unwrap();
+    let reopened = ShardedHandle::open(&path).unwrap();
+    let lost: Vec<u64> = (0..total).filter(|&n| contains_nodes(&reopened, &word(n)) != vec![n]).collect();
+    let lost_chunks = lost_ids(&reopened);
+    eprintln!("{} commits, {} searches in {secs} s; {total} words written, {} not found after a reopen{}; {lost_chunks} id(s) cited without a text",
+        commits.load(Ordering::SeqCst), searches.load(Ordering::SeqCst), lost.len(),
+        if lost.is_empty() { String::new() } else { format!(", e.g. {:?}", &lost[..lost.len().min(5)]) });
+    assert!(lost.is_empty(), "every word written is found after a reopen");
+    assert_eq!(lost_chunks, 0, "and no id, a chunk included, is cited without a text");
+    reopened.close().unwrap();
+}
+
+/// **A delta applied while a reader of the same handle reloads ends with the dictionary of the delta** (24 December
+/// 2026, the same class as a revert). It guards the final state only, and cannot be red: without the meta lock the
+/// writer made again after the delta opens the dictionary from the disk, and the reader let go then finds a writer
+/// and leaves it alone. The window the lock closes is seen by the next witness.
+#[test]
+fn a_delta_applied_while_a_reader_of_the_same_handle_reloads_ends_with_the_dictionary_of_the_delta() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-during-the-delta";
+    let _scenario = fail::FailScenario::setup();
+    let scratch = common::scratch("delta-while-reloading");
+    let src_dir = scratch.path().join("src").to_str().unwrap().to_string();
+    let dst_dir = scratch.path().join("dst").to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let src = ShardedHandle::create(&src_dir, &config).unwrap();
+    src.add_document_json(1, &serde_json::json!({ "content": "a weathervane on the barn" })).unwrap();
+    src.commit().unwrap();
+    src.close().unwrap();
+    drop(src);
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            let t = to.join(e.file_name());
+            if p.is_dir() { copy_tree(&p, &t); }
+            else if !e.file_name().to_string_lossy().ends_with(".lock") { std::fs::copy(&p, &t).unwrap(); }
+        }
+    }
+    copy_tree(Path::new(&src_dir), Path::new(&dst_dir));
+    let client_versions = lucistore::delta_sharded::compute_shard_versions(Path::new(&dst_dir), 1).unwrap();
+    let src = ShardedHandle::open(&src_dir).unwrap();
+    src.add_document_json(2, &serde_json::json!({ "content": "quernstile in the delta" })).unwrap();
+    src.commit().unwrap();
+    src.shard(0).unwrap().index.dictionary_fold().wait_settled();
+    let blob = src.export_sharded_delta(&src_dir, &client_versions).unwrap();
+    src.close().unwrap();
+    drop(src);
+
+    let dst = ShardedHandle::open(&dst_dir).unwrap();
+    let shard = dst.shard(0).unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            bounded_release(&release_rx);
+        }
+    }).unwrap();
+    std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
+        let apply = s.spawn(|| dst.apply_sharded_delta(&dst_dir, &blob));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        apply.join().unwrap().unwrap();
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+
+    let bytes = std::fs::read(Path::new(&dst_dir).join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    let held = shard.index.sfx_dictionary().unwrap();
+    eprintln!("after the delta: meta.json names {on_disk:?}; the shard holds {:?}, next ids {:?}", held.meta(), held.next_ids());
+    let found = contains_nodes(&dst, "quernstile");
+    eprintln!("the word of the delta: {found:?}");
+    assert!(held.same_parts(&on_disk) && held.next_ids() == on_disk.next_ids, "the shard holds the dictionary of the delta");
+    assert_eq!(found, vec![2], "and finds the word of the delta");
+    dst.close().unwrap();
+}
+
+/// Two copies of a one-shard index, and the delta that brings the second one to the first one plus `word` (node 2);
+/// the copy opened with `config`. Returns the copy's handle, its directory, the delta.
+fn a_copy_and_its_delta(scratch: &std::path::Path, config: &SchemaConfig, word: &str) -> (ShardedHandle, String, Vec<u8>) {
+    let src_dir = scratch.join("src").to_str().unwrap().to_string();
+    let dst_dir = scratch.join("dst").to_str().unwrap().to_string();
+    let src = ShardedHandle::create(&src_dir, config).unwrap();
+    src.add_document_json(1, &serde_json::json!({ "content": "a weathervane on the barn" })).unwrap();
+    src.commit().unwrap();
+    src.close().unwrap();
+    drop(src);
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            let t = to.join(e.file_name());
+            if p.is_dir() { copy_tree(&p, &t); }
+            else if !e.file_name().to_string_lossy().ends_with(".lock") { std::fs::copy(&p, &t).unwrap(); }
+        }
+    }
+    copy_tree(Path::new(&src_dir), Path::new(&dst_dir));
+    let client_versions = lucistore::delta_sharded::compute_shard_versions(Path::new(&dst_dir), 1).unwrap();
+    let src = ShardedHandle::open(&src_dir).unwrap();
+    src.add_document_json(2, &serde_json::json!({ "content": format!("{word} in the delta") })).unwrap();
+    src.commit().unwrap();
+    src.shard(0).unwrap().index.dictionary_fold().wait_settled();
+    let blob = src.export_sharded_delta(&src_dir, &client_versions).unwrap();
+    src.close().unwrap();
+    drop(src);
+    (ShardedHandle::open(&dst_dir).unwrap(), dst_dir, blob)
+}
+
+/// **No dictionary older than a delta is held once the delta is applied, even for a moment** (24 December 2026). A
+/// shard whose writer is not born yet (`lazy_writer`): a reader of the same shard read the meta of before and is held
+/// at `Index::load_metas#before_dictionary` while the delta is applied. Without the meta lock, the delta wrote its
+/// files meanwhile, the reader let go put the older dictionary back, and it stayed until the next reload — the reload
+/// `apply_sharded_delta` makes, held here at the same door. With it, the delta waits for the reader, and that reload
+/// finds the delta's dictionary already in place.
+#[test]
+fn no_dictionary_older_than_a_delta_is_held_once_the_delta_is_applied() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-before-the-delta";
+    const APPLY_THREAD: &str = "delta-applier";
+    let _scenario = fail::FailScenario::setup();
+    let scratch = common::scratch("delta-window");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "lazy_writer": true })).unwrap();
+    let (dst, dst_dir, blob) = a_copy_and_its_delta(scratch.path(), &config, "pellucidarn");
+    let shard = dst.shard(0).unwrap();
+
+    // One door, two holds: the reader at its first pass, then the applier's own reload at its first pass.
+    let (reader_reached_tx, reader_reached) = mpsc::channel::<()>();
+    let (reader_release, reader_release_rx) = mpsc::channel::<()>();
+    let (apply_reached_tx, apply_reached) = mpsc::channel::<()>();
+    let (apply_release, apply_release_rx) = mpsc::channel::<()>();
+    let holds = Mutex::new((reader_reached_tx, reader_release_rx, apply_reached_tx, apply_release_rx));
+    let (reader_once, apply_once) = (AtomicBool::new(false), AtomicBool::new(false));
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        let name = std::thread::current().name().map(str::to_string);
+        if name.as_deref() == Some(READER_THREAD) && !reader_once.swap(true, Ordering::SeqCst) {
+            let h = holds.lock().unwrap();
+            h.0.send(()).unwrap();
+            if h.1.recv_timeout(std::time::Duration::from_secs(30)).is_err() { eprintln!("reader door let go: {}", wait_graph()); }
+        } else if name.as_deref() == Some(APPLY_THREAD) && !apply_once.swap(true, Ordering::SeqCst) {
+            let h = holds.lock().unwrap();
+            h.2.send(()).unwrap();
+            if h.3.recv_timeout(std::time::Duration::from_secs(30)).is_err() { eprintln!("applier door let go: {}", wait_graph()); }
+        }
+    }).unwrap();
+    let held_in_the_window = std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reader_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
+        let apply = std::thread::Builder::new().name(APPLY_THREAD.to_string()).spawn_scoped(s, || dst.apply_sharded_delta(&dst_dir, &blob)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        reader_release.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        apply_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the applier's reload reached the door");
+        // The window: the delta applied, its reload not made yet.
+        let held = shard.index.sfx_dictionary().map(|d| d.meta().clone());
+        apply_release.send(()).unwrap();
+        apply.join().unwrap().unwrap();
+        held
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+    let bytes = std::fs::read(Path::new(&dst_dir).join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    eprintln!("the delta's meta.json names {on_disk:?}; in the window the shard held {held_in_the_window:?}");
+    let held = held_in_the_window.expect("a dictionary");
+    assert!(held.generations == on_disk.generations && held.pending_segments == on_disk.pending_segments,
+        "no dictionary older than the delta is held once the delta is applied");
+    dst.close().unwrap();
+}
+
+/// **A search waits for a fold at most its bound, then answers over the pending pairs, the same documents** (24
+/// December 2026). A search waits for the fold of the last commit (`wait_dictionary_folds`) so that it walks settled
+/// generations; a fold that never ends — the slot held here — made it wait without end. With `LUCIVY_DICT_WAIT_MS=300`
+/// it answers within its bound, walking the pending pairs, and its documents are the same as after the fold. The words
+/// searched are only in a pending pair.
+#[test]
+fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-fold-bound");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a heron by the weir" })).unwrap();
+    index.commit().unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    fold.wait_settled();
+    // The slot held: the pair of the next commit stays pending, and no fold ends.
+    assert!(fold.begin(), "the fold slot is free");
+    index.add_document_json(2, &serde_json::json!({ "content": "thimblecress beside the millrace" })).unwrap();
+    index.add_document_json(3, &serde_json::json!({ "content": "thimblecress again under the bridge" })).unwrap();
+    index.commit().unwrap();
+    std::env::set_var("LUCIVY_DICT_WAIT_MS", "300");
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let answered = std::thread::scope(|s| {
+        s.spawn(|| { let _ = answer_tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contains_nodes(&index, "thimblecress")))); });
+        let answered = answer_rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Whatever came, the slot goes, so that a search still waiting ends.
+        fold.finish();
+        answered
+    });
+    std::env::remove_var("LUCIVY_DICT_WAIT_MS");
+    let waited = started.elapsed();
+    eprintln!("the search, the fold never ending: {:?} after {waited:?}", answered.as_ref().map(|r| r.as_ref().ok()));
+    let before = answered.expect("the search answers within its bound instead of waiting without end")
+        .expect("and answers, without an error");
+    // The fold played: a commit with a new pair folds every pending one.
+    index.add_document_json(4, &serde_json::json!({ "content": "a kettle on the range" })).unwrap();
+    index.commit().unwrap();
+    fold.wait_settled();
+    let after = contains_nodes(&index, "thimblecress");
+    eprintln!("the same search after the fold: {after:?}");
+    assert_eq!(before, vec![2, 3], "past its bound, the search finds the documents of the pending pair");
+    assert_eq!(before, after, "the same documents as after the fold");
+    index.close().unwrap();
 }
