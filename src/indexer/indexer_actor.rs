@@ -493,6 +493,8 @@ pub(crate) fn create_indexer_actor<D: Document>(
     // Docs handler: AddBatch<D> in Envelope.local
     actor.register(TypedHandler::<IndexerDocsMsg, _>::with_priority(
         |state, _msg, _reply, local, ctx| {
+            // Test door: a worker held before it indexes a batch of documents.
+            crate::fail_point!("indexer::before_documents");
             let batch = local
                 .and_then(|l| l.downcast::<AddBatch<D>>().ok())
                 .map(|b| *b);
