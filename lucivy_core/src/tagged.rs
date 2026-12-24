@@ -273,6 +273,11 @@ impl ShardedHandle {
     /// Brings one shard back to the meta it is given, and reopens it from the disk.
     fn set_shard_meta(shard: &LucivyHandle, meta: &[u8]) -> Result<(), String> {
         shard.reopen_writer_after(|| {
+            // Under the meta lock a reader reloading holds from its read of meta.json to the opening of the dictionary
+            // it names (24 December 2026): a reader that read the meta of before cannot open its dictionary in
+            // between. Taken here, on the caller's thread, and released before the reader's reload below.
+            let _meta_lock = shard.index.directory().acquire_lock(&ld_lucivy::directory::META_LOCK)
+                .map_err(|e| format!("meta lock: {e}"))?;
             shard.index.directory().atomic_write(Path::new("meta.json"), meta).map_err(|e| format!("meta.json: {e}"))?;
             shard.index.reload_sfx_dictionary().map_err(|e| format!("dictionary: {e}"))
         })?;
