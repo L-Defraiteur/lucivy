@@ -4,6 +4,22 @@
 
 Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
 
+### What's new in 4.7.3
+
+- **Words of the shared dictionary are no longer lost** when commits, searches, merges or reloads cross on the same
+  index (`sfx_version` 4). In some of those orders a commit could leave words without their text: the documents were
+  there, but a search no longer found them, and the loss stayed after a reopen. 4.7.3 closes every such window we
+  found; a commit that would write such a word now fails instead of writing it.
+- **An index already damaged by that loss no longer opens in silence**: opening it fails with an error that names the
+  missing dictionary file. Rebuild that index from your documents (or restore a copy taken before the damage); nothing
+  else has to change. Indexes that are whole open as they are: the form of the index does not change, and 4.7.2 still
+  opens what 4.7.3 writes.
+- **Two new settings, both with a default that needs no change**:
+  - a writer that is dropped waits up to 5 s for its workers and its dictionary fold before letting go
+    (`IndexWriterOptions::drop_wait` in the Rust engine), and says so in the log past it;
+  - `LUCIVY_DICT_WAIT_MS` (environment variable read by `lucivy-core`, default 30000): how long a search waits for a dictionary fold in
+    progress; past it, it answers from the not-yet-folded texts, with the same documents, and says so once in the log.
+
 ### What's new in 4.7.2
 
 - **An older lucivy opens an index a newer one created**, when it reads its form: since 4.6.0 a new tagged index
