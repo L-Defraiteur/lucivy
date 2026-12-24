@@ -820,3 +820,271 @@ fn test_failpoints_a_failed_commit_then_a_rollback_leaves_no_dictionary_ahead_an
     assert_eq!(found_rolled_back, 0, "the rolled back document is gone");
     Ok(())
 }
+
+/// Every `(id, text)` the live dictionary of `index` holds for `field`, and the ids that carry two different texts.
+fn ids_with_two_texts(index: &Index, field: ld_lucivy::schema::Field) -> Vec<(u32, String, String)> {
+    let Some(dictionary) = index.sfx_dictionary() else { return Vec::new() };
+    let Some(texts) = dictionary.field(field.field_id()).and_then(|f| f.termtexts_reader()) else { return Vec::new() };
+    let mut seen: std::collections::HashMap<u32, String> = Default::default();
+    let mut twice = Vec::new();
+    for (id, text, _) in texts.iter() {
+        match seen.get(&id) {
+            Some(first) if first != text => twice.push((id, first.clone(), text.to_string())),
+            Some(_) => {}
+            None => { seen.insert(id, text.to_string()); }
+        }
+    }
+    twice
+}
+
+/// **A handle with no writer always takes the dictionary of the disk, even an older one** (24 December 2026, review
+/// of `8d635a9`). Only a writer can be ahead of the disk. A second `Index` without a writer, after `meta.json` went
+/// back to an earlier one (as a revert writes it), must hold the dictionary that meta names, not keep its own because
+/// its `next_generation` is higher.
+#[test]
+fn test_failpoints_a_handle_without_a_writer_always_takes_the_dictionary_of_the_disk() -> ld_lucivy::Result<()> {
+    use ld_lucivy::directory::MmapDirectory;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a wren on the gate"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let earlier = index.directory().atomic_read(Path::new("meta.json")).unwrap();
+    for words in ["moss on the north wall", "a cart without its wheel"] {
+        writer.add_document(doc!(text => words))?;
+        writer.commit()?;
+        index.dictionary_fold().wait_settled();
+    }
+    drop(writer);
+    let other = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    index.directory().atomic_write(Path::new("meta.json"), &earlier).unwrap();
+    let wanted = other.parse_metas(&String::from_utf8(earlier).unwrap())?.sfx_dictionary.expect("a dictionary");
+    other.load_metas()?;
+    let held = other.sfx_dictionary().expect("a dictionary").meta().clone();
+    eprintln!("meta.json went back to {wanted:?}; the handle without a writer holds {held:?}");
+    assert_eq!(held, wanted, "a handle without a writer holds the dictionary of the disk");
+    Ok(())
+}
+
+/// A directory whose reads of the files a name contains (both substrings) fail with an I/O error — not "absent" —
+/// while `broken` holds that name: a store that answers badly, too many open files.
+#[derive(Clone, Debug)]
+struct FlakyDirectory {
+    inner: Box<dyn Directory>,
+    broken: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl FlakyDirectory {
+    fn fails(&self, path: &Path) -> Option<ld_lucivy::directory::error::OpenReadError> {
+        let name = path.to_string_lossy();
+        let broken = self.broken.lock().unwrap();
+        let (a, b) = broken.as_ref()?;
+        (name.contains(a.as_str()) && name.contains(b.as_str())).then(|| ld_lucivy::directory::error::OpenReadError::IoError {
+            io_error: std::sync::Arc::new(std::io::Error::other("the store does not answer")),
+            filepath: path.to_path_buf(),
+        })
+    }
+}
+
+impl Directory for FlakyDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<std::sync::Arc<dyn ld_lucivy::directory::FileHandle>, ld_lucivy::directory::error::OpenReadError> {
+        if let Some(e) = self.fails(path) { return Err(e); }
+        self.inner.get_file_handle(path)
+    }
+    fn delete(&self, path: &Path) -> Result<(), ld_lucivy::directory::error::DeleteError> { self.inner.delete(path) }
+    fn exists(&self, path: &Path) -> Result<bool, ld_lucivy::directory::error::OpenReadError> {
+        if let Some(e) = self.fails(path) { return Err(e); }
+        self.inner.exists(path)
+    }
+    fn open_write(&self, path: &Path) -> Result<ld_lucivy::directory::WritePtr, ld_lucivy::directory::error::OpenWriteError> { self.inner.open_write(path) }
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, ld_lucivy::directory::error::OpenReadError> { self.inner.atomic_read(path) }
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> { self.inner.atomic_write(path, data) }
+    fn atomic_write_unsynced(&self, path: &Path, data: &[u8]) -> std::io::Result<()> { self.inner.atomic_write_unsynced(path, data) }
+    fn persist_pending(&self) -> std::io::Result<()> { self.inner.persist_pending() }
+    fn sync_directory(&self) -> std::io::Result<()> { self.inner.sync_directory() }
+    fn defers_syncs(&self) -> bool { self.inner.defers_syncs() }
+    fn acquire_lock(&self, lock: &ld_lucivy::directory::Lock) -> Result<ld_lucivy::directory::DirectoryLock, ld_lucivy::directory::error::LockError> { self.inner.acquire_lock(lock) }
+    fn watch(&self, callback: ld_lucivy::directory::WatchCallback) -> ld_lucivy::Result<ld_lucivy::directory::WatchHandle> { self.inner.watch(callback) }
+}
+
+/// **A dictionary pair that cannot be read is not an absent pair** (24 December 2026, review of `8d635a9`). A fold
+/// that met an I/O error on a pending pair skipped it, wrote a generation without its texts, and the pair left
+/// `meta.json` and was deleted as consumed: its words were lost. Only "the file does not exist" is skipped; any
+/// other error stops the fold, and the pair stays pending, on disk, until a fold can read it.
+#[test]
+fn test_failpoints_a_pair_that_cannot_be_read_is_neither_folded_away_nor_deleted() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    drop(ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?);
+    let broken = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let flaky = FlakyDirectory { inner: Box::new(MmapDirectory::open(dir.path()).unwrap()), broken: broken.clone() };
+    let index = Index::open(flaky)?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    writer.add_document(doc!(text => "pebblethorn under the eaves"))?;
+    writer.commit()?;
+    let pending = index.load_metas()?.sfx_dictionary.expect("a dictionary").pending_segments;
+    assert_eq!(pending.len(), 1, "meta.json names the first commit's pair");
+    index.dictionary_fold().finish();
+    let pair_on_disk = || std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok())
+        .any(|e| { let n = e.file_name().to_string_lossy().to_string(); n.contains(&pending[0]) && n.contains("minted") });
+
+    *broken.lock().unwrap() = Some((pending[0].clone(), "minted".to_string()));
+    writer.add_document(doc!(text => "a gull on the slipway"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+    let named = on_disk.pending_segments.contains(&pending[0]);
+    let kept = pair_on_disk();
+    eprintln!("its pair unreadable, after a commit and its fold: meta.json names {on_disk:?}; the pair is {} meta.json and {} on disk",
+        if named { "in" } else { "out of" }, if kept { "still" } else { "no longer" });
+    *broken.lock().unwrap() = None;
+    assert!(kept, "an unreadable pair is not deleted");
+    assert!(named, "an unreadable pair stays pending in meta.json");
+
+    writer.add_document(doc!(text => "a lantern on the jetty"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let reader = index.reader()?;
+    reader.reload()?;
+    let found = reader.searcher().search(&ContainsQueryV3::new(text, "pebblethorn".to_string()), &Count)?;
+    eprintln!("readable again, after a commit: {found} document(s) found");
+    assert_eq!(found, 1, "readable again, its words are folded and found");
+    Ok(())
+}
+
+/// **A new writer on a handle a dropped writer used loses no word** (24 December 2026, review of `8d635a9`). A
+/// writer dropped without a commit nor a rollback minted ids for its words in the dictionary's pending table; the
+/// next writer on the same `Index` met the same word there as minted already, and nobody wrote its text: the word
+/// was lost at the commit.
+#[test]
+fn test_failpoints_a_new_writer_after_a_dropped_one_loses_no_word() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut first: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    first.add_document(doc!(text => "a pier at low tide"))?;
+    first.commit()?;
+    index.dictionary_fold().wait_settled();
+    first.add_document(doc!(text => "thornbellow left unsaid"))?;
+    drop(first);
+
+    let mut second: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    second.add_document(doc!(text => "thornbellow written again"))?;
+    second.commit()?;
+    index.dictionary_fold().wait_settled();
+    let reader = index.reader()?;
+    reader.reload()?;
+    let query = ContainsQueryV3::new(text, "thornbellow".to_string());
+    let found_here = reader.searcher().search(&query, &Count)?;
+    drop(second);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
+    eprintln!("the word written again by the second writer: {found_here} found on the same index, {found_reopened} after a reopen");
+    assert_eq!((found_here, found_reopened), (1, 1), "the second writer's word is found");
+    Ok(())
+}
+
+/// **A writer made on a handle behind the disk mints no id twice** (24 December 2026, review of `8d635a9`). A
+/// handle opened when the dictionary had minted few ids, then reloaded after another writer minted more, kept its
+/// own counter: a writer made on it gave the other's ids again, to other words.
+#[test]
+fn test_failpoints_a_writer_made_on_a_handle_behind_the_disk_mints_no_id_twice() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a quiet lane"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let behind = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    writer.add_document(doc!(text => "sorrelwick and marlpenny by the weir"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+
+    behind.load_metas()?;
+    let mut late: IndexWriter = behind.writer_with_num_threads(1, 20_000_000)?;
+    late.add_document(doc!(text => "quillberry over the hedgerow"))?;
+    late.commit()?;
+    behind.dictionary_fold().wait_settled();
+    drop(late);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let twice = ids_with_two_texts(&reopened, text);
+    let searcher = reopened.reader()?.searcher();
+    let counts: Vec<usize> = ["sorrelwick", "marlpenny", "quillberry"].iter()
+        .map(|w| searcher.search(&ContainsQueryV3::new(text, w.to_string()), &Count).unwrap()).collect();
+    eprintln!("ids with two texts: {} {:?}; found {counts:?}", twice.len(), twice.iter().take(3).collect::<Vec<_>>());
+    assert!(twice.is_empty(), "no id carries two texts");
+    assert_eq!(counts, vec![1, 1, 1], "each word finds its document");
+    Ok(())
+}
+
+/// **A rollback never commits the commit it undoes** (24 December 2026, review of `8d635a9`). A commit names its
+/// pair and starts the fold; its `save_metas` fails. The fold, free, finishes and asks for `meta.json`, which the
+/// updater writes with the segments the failed commit had marked committed in RAM. The rollback must leave
+/// `meta.json` as it was before that commit, the fold free.
+#[test]
+fn test_failpoints_a_rollback_never_commits_the_commit_it_undoes() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a buoy rings offshore"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let before = index.load_metas()?;
+
+    writer.add_document(doc!(text => "caskmallow in the cellar"))?;
+    fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
+    let failed = writer.commit();
+    assert!(failed.is_err(), "the commit fails");
+    // The fold the commit started, free, may finish and ask for meta.json now.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    writer.rollback()?;
+    fail::remove("save_metas");
+    let after = index.load_metas()?;
+    let same_segments = after.segments.iter().map(|s| s.id()).collect::<Vec<_>>() == before.segments.iter().map(|s| s.id()).collect::<Vec<_>>();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "caskmallow".to_string()), &Count)?;
+    eprintln!("after the rollback: meta.json has {} segment(s), {} before; the rolled back word: {found} found after a reopen",
+        after.segments.len(), before.segments.len());
+    assert!(same_segments, "meta.json keeps the segments of before the failed commit");
+    assert_eq!(found, 0, "the rolled back document is not committed");
+    Ok(())
+}
