@@ -153,7 +153,12 @@ pub(crate) fn fold_new_texts(
             if !meta.field_ids.contains(&f) { meta.field_ids.push(f); }
         }
         meta.field_ids.sort_unstable();
-        meta.pending_segments.extend(new_pending);
+        // Once each: a commit that failed after this swap and is played again names the same pairs again.
+        for uuid in new_pending {
+            if !meta.pending_segments.contains(&uuid) {
+                meta.pending_segments.push(uuid);
+            }
+        }
         let next = SfxDictionary::open(index.directory(), &meta, Some(&dictionary));
         next.forget_committed_pending();
         index.set_sfx_dictionary(Some(Arc::new(next)));
@@ -303,6 +308,9 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         generations.push(compact);
     }
     let compact_ms = t_compact.elapsed().as_secs_f64() * 1e3;
+
+    // Test door: what happens between a fold's new generation written and its swap into the live dictionary.
+    crate::fail_point!("fold_once::before_swap");
 
     // Swap: the live meta may have gained pairs since the snapshot.
     let t_open = std::time::Instant::now();
