@@ -499,7 +499,7 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
         });
         for t in 0..3 {
             let done = done_tx.clone();
-            let (index, stop, written, searches) = (&index, &stop, &written, &searches);
+            let (index, stop, written, searches) = (index, stop, written, &searches);
             s.spawn(move || {
                 let mut k = t as u64;
                 while !stop.load(Ordering::SeqCst) {
