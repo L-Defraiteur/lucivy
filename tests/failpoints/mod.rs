@@ -4,6 +4,31 @@ use ld_lucivy::directory::{Directory, ManagedDirectory, RamDirectory, Terminatin
 use ld_lucivy::schema::{Schema, TEXT};
 use ld_lucivy::{doc, Index, IndexWriter, Term};
 
+/// What luciole says waits on what: in the message of a witness that gave up waiting (24 December 2026).
+fn wait_graph() -> String {
+    format!("luciole wait graph:\n{}", ld_lucivy::actor::scheduler::dump_wait_graph_text())
+}
+
+/// The release of a door, bounded: 30 s at most, then the door lets go and says what waits on what, so that a witness
+/// fails instead of freezing a pass.
+fn bounded_release(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>) {
+    allow_stacks();
+    if rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+        eprintln!("a door held 30 s lets go: {}", wait_graph());
+    }
+}
+
+/// Let another session of the same user take this process's stacks (`ptrace_scope=1`).
+fn allow_stacks() {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" { fn prctl(option: i32, ...) -> i32; }
+        // PR_SET_PTRACER, PR_SET_PTRACER_ANY: a stack can be taken by `eu-stack -p` from another session.
+        unsafe { prctl(0x5961_6d61, u64::MAX as std::ffi::c_ulong); }
+    }
+}
+
+
 #[test]
 fn test_failpoints_managed_directory_gc_if_delete_fails() {
     let _scenario = fail::FailScenario::setup();
@@ -314,12 +339,12 @@ fn test_failpoints_an_index_opened_while_a_fold_lands_finds_the_folded_words() -
     fail::cfg_callback("Index::open#before_dictionary", move || {
         if !once.swap(true, Ordering::SeqCst) {
             reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            bounded_release(&release_rx);
         }
     }).unwrap();
     let path = dir.path().to_path_buf();
     let opener = std::thread::spawn(move || Index::open(MmapDirectory::open(&path).unwrap()));
-    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the second index reached the door");
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the second index reached the door");
 
     // 3. Meanwhile the writer commits again: the fold takes both pairs, `meta.json` names the generation, the consumed
     // pairs are deleted, the files collected.
@@ -409,14 +434,14 @@ fn test_failpoints_a_reader_whose_reload_lands_across_a_fold_finds_the_folded_wo
     fail::cfg_callback("Index::load_metas#before_dictionary", move || {
         if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
             reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            bounded_release(&release_rx);
         }
     }).unwrap();
     let for_reader = opened.clone();
     let reader_thread = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn(move || {
         for_reader.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()
     }).unwrap();
-    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the reader reached the door");
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
     let try_meta_lock = Lock { filepath: META_LOCK.filepath.clone(), is_blocking: false };
     let lock_held = index.directory().acquire_lock(&try_meta_lock).is_err();
     eprintln!("reader held at the door; the meta lock is {}", if lock_held { "held" } else { "FREE" });
@@ -602,14 +627,14 @@ fn test_failpoints_a_reader_across_a_fold_of_a_writer_that_ignores_the_meta_lock
     fail::cfg_callback("Index::load_metas#before_dictionary", move || {
         if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
             reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            bounded_release(&release_rx);
         }
     }).unwrap();
     let for_reader = opened.clone();
     let reader_thread = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn(move || {
         for_reader.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()
     }).unwrap();
-    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the reader reached the door");
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the reader reached the door");
 
     writer.add_document(doc!(text => "rope coils on a wet deck"))?;
     writer.commit()?;
@@ -684,7 +709,7 @@ fn test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word()
     fail::cfg_callback("commit::after_fold_new_texts", move || {
         if !once.swap(true, Ordering::SeqCst) {
             reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            bounded_release(&release_rx);
         }
     }).unwrap();
     let committer = std::thread::spawn(move || -> ld_lucivy::Result<IndexWriter> {
@@ -692,7 +717,7 @@ fn test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word()
         writer.commit()?;
         Ok(writer)
     });
-    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the commit reached the door");
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit reached the door");
     eprintln!("commit held after fold_new_texts: the live dictionary names {:?}; meta.json names {:?}",
         index.sfx_dictionary().map(|d| d.meta().clone()), meta_json(&index)?);
     reader.reload()?;
@@ -1103,7 +1128,7 @@ fn hold_at(name: &'static str, thread: Option<&'static str>) -> (std::sync::mpsc
     fail::cfg_callback(name, move || {
         if thread.is_none_or(|t| std::thread::current().name() == Some(t)) && !once.swap(true, Ordering::SeqCst) {
             reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            bounded_release(&release_rx);
         }
     }).unwrap();
     (reached_rx, release_tx)
@@ -1138,11 +1163,11 @@ fn test_failpoints_a_search_that_read_the_meta_before_a_writer_is_made_never_put
     let (writer_reached, writer_release) = hold_at("IndexWriter::new#after_dictionary", None);
     let made = std::thread::scope(|s| -> ld_lucivy::Result<IndexWriter> {
         let search = std::thread::Builder::new().name(SEARCH.to_string()).spawn_scoped(s, || index.load_metas()).unwrap();
-        search_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the search reached its door");
+        search_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the search reached its door");
         // The disk goes back, as a delta or a revert writes it.
         index.directory().atomic_write(Path::new("meta.json"), &earlier).unwrap();
         let make = s.spawn(|| index.writer_with_num_threads::<ld_lucivy::LucivyDocument>(1, 20_000_000));
-        writer_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the writer reached its door");
+        writer_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the writer reached its door");
         search_release.send(()).unwrap();
         search.join().unwrap()?;
         writer_release.send(()).unwrap();
@@ -1187,7 +1212,7 @@ fn test_failpoints_a_merge_never_commits_a_commit_that_was_refused() -> ld_luciv
     let (merge_reached, merge_release) = hold_at("merge_task::after_run", None);
     writer.add_document(doc!(text => "a well behind the chapel"))?;
     writer.commit()?;
-    merge_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the policy's merge reached its door");
+    merge_reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the policy's merge reached its door");
     index.dictionary_fold().wait_settled();
     let before = index.load_metas()?;
 
@@ -1286,7 +1311,7 @@ fn test_failpoints_the_drop_of_a_writer_waits_at_most_its_bound_and_a_late_word_
 
     let (reached, release) = hold_at("indexer::before_documents", None);
     first.add_document(doc!(text => "hollowquince left unsaid"))?;
-    reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker reached its door");
+    reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
     let t = std::time::Instant::now();
     drop(first);
     let waited = t.elapsed();
@@ -1334,7 +1359,7 @@ fn test_failpoints_a_commit_refused_by_the_text_check_succeeds_once_played_again
     index.dictionary_fold().wait_settled();
     let (reached, release) = hold_at("indexer::before_documents", None);
     first.add_document(doc!(text => "duskwillow never committed"))?;
-    reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker reached its door");
+    reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the worker reached its door");
     drop(first);
     let mut second: IndexWriter = index.writer_with_options(options())?;
     release.send(()).unwrap();
