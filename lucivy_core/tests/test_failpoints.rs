@@ -226,3 +226,65 @@ fn a_close_after_a_tagged_commit_cut_before_the_root_leaves_the_shard_ahead() {
     assert_eq!(snap(&index), at_1, "back at 1: the failed document is gone");
     assert_eq!(index.tagged_generations().unwrap(), (vec![1], 1));
 }
+
+/// **A revert while a reader of the same handle reloads leaves the dictionary of the reverted meta** (24 December
+/// 2026, review of `8d635a9`, D4b). `revert_to` writes `meta.json` and reloads the dictionary; a reader of the same
+/// shard that read the meta of before and opens its dictionary afterwards must not put it back. The door
+/// `Index::load_metas#before_dictionary` holds the reader after its read while the revert runs.
+#[test]
+fn a_revert_while_a_reader_of_the_same_handle_reloads_leaves_the_dictionary_of_the_reverted_meta() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    const READER_THREAD: &str = "shard-reader-held-at-the-door";
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("revert-while-reloading");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "aldertwine near the old well" })).unwrap();
+    index.commit_tagged(1).unwrap();
+    index.add_document_json(2, &serde_json::json!({ "content": "fennelroost above the barn" })).unwrap();
+    index.commit_tagged(2).unwrap();
+    let shard = index.shard(0).unwrap();
+    shard.index.dictionary_fold().wait_settled();
+    let nodes = |word: &str| -> Vec<u64> {
+        let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": word })).unwrap();
+        let mut n = index.node_ids_of(&index.search(&q, 100, None).unwrap()).unwrap();
+        n.sort();
+        n
+    };
+
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    std::thread::scope(|s| {
+        let reader = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn_scoped(s, || shard.reader.reload()).unwrap();
+        reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the reader reached the door");
+        let revert = s.spawn(|| index.revert_to(1));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        revert.join().unwrap().unwrap();
+    });
+    fail::remove("Index::load_metas#before_dictionary");
+
+    let bytes = std::fs::read(dir.path().join("shard_0").join("meta.json")).unwrap();
+    let on_disk = shard.index.parse_metas(&String::from_utf8(bytes).unwrap()).unwrap().sfx_dictionary.unwrap();
+    let held = shard.index.sfx_dictionary().unwrap();
+    eprintln!("after the revert: meta.json names {on_disk:?}; the shard holds {:?}, next ids {:?}", held.meta(), held.next_ids());
+    assert!(held.same_parts(&on_disk) && held.next_ids() == on_disk.next_ids, "the shard holds the dictionary of the reverted meta");
+    assert_eq!(nodes("fennelroost"), Vec::<u64>::new(), "the reverted document is gone");
+    index.add_document_json(3, &serde_json::json!({ "content": "gorsequill on the stile" })).unwrap();
+    index.commit_tagged(3).unwrap();
+    assert_eq!(nodes("gorsequill"), vec![3], "a word written after the revert finds its document only");
+    assert_eq!(nodes("aldertwine"), vec![1], "and the word kept finds its own");
+    index.close().unwrap();
+}
