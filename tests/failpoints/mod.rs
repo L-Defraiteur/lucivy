@@ -366,7 +366,8 @@ fn test_failpoints_an_index_opened_while_a_fold_lands_finds_the_folded_words() -
 /// deletes the pairs a fold consumed in `delete_consumed_pairs`, right after `save_metas`, without that lock. The door
 /// `Index::load_metas#before_dictionary` holds a reader of a second `Index` after it read `meta.json` (still naming
 /// the pending pair) and before it opens the dictionary, while the writer folds, writes `meta.json` and deletes the
-/// pair. Released, the reader must find the word of that pair at its first search.
+/// pair. Released, the reader must find the word of that pair at its first search. Red at `d78565045` (0 documents,
+/// no error); since `delete_consumed_pairs` tries the meta lock, the pair is kept while the reader holds it.
 #[test]
 fn test_failpoints_a_reader_whose_reload_lands_across_a_fold_finds_the_folded_words() -> ld_lucivy::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -429,9 +430,12 @@ fn test_failpoints_a_reader_whose_reload_lands_across_a_fold_finds_the_folded_wo
         index.dictionary_fold().wait_settled();
         let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
         let folded = on_disk.pending_segments.iter().all(|u| !pending.contains(u));
-        let deleted = pending.iter().all(|u| find_pair(index.directory(), u, text.field_id()).is_none());
-        if folded && deleted {
-            eprintln!("while the reader holds the meta lock: meta.json names {:?}, the consumed pair is deleted", on_disk);
+        if folded {
+            // The fold's `meta.json` is written: let its deletion of the consumed pairs run, or skip.
+            index.dictionary_fold().wait_settled();
+            let deleted = pending.iter().all(|u| find_pair(index.directory(), u, text.field_id()).is_none());
+            eprintln!("while the reader holds the meta lock: meta.json names {:?}, the consumed pair is {}",
+                on_disk, if deleted { "deleted" } else { "kept" });
             break;
         }
         assert!(std::time::Instant::now() < deadline, "the fold did not land: {on_disk:?}");
@@ -448,5 +452,191 @@ fn test_failpoints_a_reader_whose_reload_lands_across_a_fold_finds_the_folded_wo
     let found = reader.searcher().search(&ContainsQueryV3::new(text, "brambleshade".to_string()), &Count)?;
     eprintln!("first search, no second reload: {found} document(s) found");
     assert_eq!(found, 1, "the reader finds the word of the consumed pair, with no second reload");
+    Ok(())
+}
+
+/// A dictionary index on disk, its writer, and a first commit whose pair stays pending in `meta.json` (the fold slot
+/// held through it): `(index, writer, field, pending segment uuids)`.
+fn dictionary_index_with_a_pending_pair(dir: &Path, words: &str) -> ld_lucivy::Result<(Index, IndexWriter, ld_lucivy::schema::Field, Vec<String>)> {
+    use ld_lucivy::suffix_fst::dictionary::find_pair;
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir)?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    writer.add_document(doc!(text => words))?;
+    writer.commit()?;
+    let pending = index.load_metas()?.sfx_dictionary.expect("a dictionary").pending_segments;
+    assert!(!pending.is_empty(), "meta.json names the first commit's pair as pending");
+    assert!(pending.iter().all(|u| find_pair(index.directory(), u, text.field_id()).is_some()), "the pair is on disk");
+    index.dictionary_fold().finish();
+    Ok((index, writer, text, pending))
+}
+
+/// Wait until `meta.json` names none of `pending` (a fold consumed them) and the fold's write of it is settled.
+fn wait_folded(index: &Index, pending: &[String]) -> ld_lucivy::Result<ld_lucivy::index::SfxDictionaryMeta> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        index.dictionary_fold().wait_settled();
+        let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+        if on_disk.pending_segments.iter().all(|u| !pending.contains(u)) {
+            index.dictionary_fold().wait_settled();
+            return Ok(on_disk);
+        }
+        assert!(std::time::Instant::now() < deadline, "the fold did not land: {on_disk:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// **A consumed pair is not deleted while the meta lock is held, and leaves at the next commit** (24 December 2026).
+/// `delete_consumed_pairs` tries the meta lock without waiting: held — here by the test, as by a reader reloading — the
+/// pair the fold consumed stays on disk; `meta.json` no longer names it, so no reader opens it. Released, the next
+/// commit deletes it.
+#[test]
+fn test_failpoints_a_consumed_pair_waits_for_the_meta_lock_and_leaves_at_the_next_commit() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::{Lock, META_LOCK};
+    use ld_lucivy::query::ContainsQueryV3;
+    use ld_lucivy::suffix_fst::dictionary::find_pair;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (index, mut writer, text, pending) = dictionary_index_with_a_pending_pair(dir.path(), "thistlecrown by the mill pond")?;
+    let on_disk_pair = |index: &Index| pending.iter().any(|u| find_pair(index.directory(), u, text.field_id()).is_some());
+
+    let meta_lock = index.directory().acquire_lock(&Lock { filepath: META_LOCK.filepath.clone(), is_blocking: false })
+        .expect("the meta lock is free");
+    writer.add_document(doc!(text => "gulls argue over the harbour"))?;
+    writer.commit()?;
+    let on_disk = wait_folded(&index, &pending)?;
+    let kept = on_disk_pair(&index);
+    eprintln!("meta lock held: meta.json names {on_disk:?}; the consumed pair is {}", if kept { "kept" } else { "deleted" });
+    assert!(kept, "the consumed pair is not deleted while the meta lock is held");
+    assert!(on_disk.pending_segments.iter().all(|u| !pending.contains(u)), "and meta.json no longer names it");
+    drop(meta_lock);
+
+    writer.add_document(doc!(text => "a kettle sings in the back room"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let left = on_disk_pair(&index);
+    eprintln!("meta lock released, next commit: the consumed pair is {}", if left { "still there" } else { "deleted" });
+    assert!(!left, "the next commit deletes the consumed pair");
+
+    let reader = index.reader()?;
+    reader.reload()?;
+    let found = reader.searcher().search(&ContainsQueryV3::new(text, "thistlecrown".to_string()), &Count)?;
+    eprintln!("the word of the consumed pair: {found} document(s) found");
+    assert_eq!(found, 1, "its word is found in the generation that folded it");
+    Ok(())
+}
+
+/// **A dictionary part the meta names and the disk lacks, even after a second read, is an error that names it**
+/// (24 December 2026). Before, `SfxDictionary::open_with` skipped it in silence and its words answered nothing.
+#[test]
+fn test_failpoints_a_dictionary_part_gone_for_good_is_an_error_that_names_it() -> ld_lucivy::Result<()> {
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::suffix_fst::dictionary::find_pair;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (index, writer, text, pending) = dictionary_index_with_a_pending_pair(dir.path(), "mossgrave beneath the old bridge")?;
+    // The pair is deleted and meta.json still names it: no meta written since replaces it.
+    for uuid in &pending {
+        let (sfx, texts) = find_pair(index.directory(), uuid, text.field_id()).expect("the pair is on disk");
+        index.directory().delete(&sfx).unwrap();
+        index.directory().delete(&texts).unwrap();
+    }
+    drop(writer);
+    match Index::open(MmapDirectory::open(dir.path()).unwrap()) {
+        Ok(opened) => {
+            let (minted, missing) = dictionary_holes(&opened, text);
+            panic!("Index::open opened a dictionary without the pair meta.json names: {missing} of {minted} minted ids without a text");
+        }
+        Err(e) => {
+            let message = e.to_string();
+            eprintln!("Index::open: {message}");
+            assert!(pending.iter().all(|u| message.contains(u.as_str())), "the error names the missing pair: {message}");
+        }
+    }
+    Ok(())
+}
+
+/// **A reader whose reload lands across a fold of a writer that ignores the meta lock still finds the folded words,
+/// or fails — never zero results without an error** (24 December 2026). A writer of an older lucivy, in another
+/// process, deletes the consumed pairs without trying the meta lock. The door `Index::load_metas#before_dictionary`
+/// holds a reader (`ReloadPolicy::Manual`) after it read `meta.json`; the writer folds and writes `meta.json`, and the
+/// test deletes the consumed pair itself, as that writer would. Released, the reader reads `meta.json` again.
+#[test]
+fn test_failpoints_a_reader_across_a_fold_of_a_writer_that_ignores_the_meta_lock_never_answers_nothing_in_silence() -> ld_lucivy::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+    use ld_lucivy::suffix_fst::dictionary::find_pair;
+    use ld_lucivy::ReloadPolicy;
+
+    const READER_THREAD: &str = "reader-held-at-the-door";
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    let opened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    writer.add_document(doc!(text => "cinderwhistle along the quay"))?;
+    writer.commit()?;
+    let pending = index.load_metas()?.sfx_dictionary.expect("a dictionary").pending_segments;
+    assert!(!pending.is_empty(), "meta.json names the first commit's pair as pending");
+    index.dictionary_fold().finish();
+
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("Index::load_metas#before_dictionary", move || {
+        if std::thread::current().name() == Some(READER_THREAD) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    let for_reader = opened.clone();
+    let reader_thread = std::thread::Builder::new().name(READER_THREAD.to_string()).spawn(move || {
+        for_reader.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()
+    }).unwrap();
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the reader reached the door");
+
+    writer.add_document(doc!(text => "rope coils on a wet deck"))?;
+    writer.commit()?;
+    let on_disk = wait_folded(&index, &pending)?;
+    // The writer that ignores the meta lock: the consumed pair deleted under the reader.
+    for uuid in &pending {
+        if let Some((sfx, texts)) = find_pair(index.directory(), uuid, text.field_id()) {
+            index.directory().delete(&sfx).unwrap();
+            index.directory().delete(&texts).unwrap();
+        }
+    }
+    assert!(pending.iter().all(|u| find_pair(index.directory(), u, text.field_id()).is_none()), "the consumed pair is gone");
+    eprintln!("reader held at the door; meta.json names {on_disk:?}; the consumed pair is deleted by a writer that ignores the meta lock");
+
+    release_tx.send(()).unwrap();
+    let reader: ld_lucivy::Result<ld_lucivy::IndexReader> = reader_thread.join().unwrap();
+    fail::remove("Index::load_metas#before_dictionary");
+    let (minted, missing) = dictionary_holes(&opened, text);
+    eprintln!("dictionary of the reader: {missing} of {minted} minted ids without a text; its meta: {:?}",
+        opened.sfx_dictionary().map(|d| d.meta().clone()));
+    match reader {
+        Err(e) => eprintln!("the reader failed, and says so: {e}"),
+        Ok(reader) => {
+            let found = reader.searcher().search(&ContainsQueryV3::new(text, "cinderwhistle".to_string()), &Count)?;
+            eprintln!("first search, no second reload: {found} document(s) found");
+            assert_eq!(found, 1, "a reader that did not fail finds the word of the consumed pair");
+        }
+    }
     Ok(())
 }
