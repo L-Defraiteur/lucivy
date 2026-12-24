@@ -712,3 +712,40 @@ fn no_dictionary_older_than_a_delta_is_held_once_the_delta_is_applied() {
         "no dictionary older than the delta is held once the delta is applied");
     dst.close().unwrap();
 }
+
+/// **A search waits for a fold at most its bound, then says so** (24 December 2026). A search waits for the fold of
+/// the last commit (`wait_dictionary_folds`) so that it walks settled generations; a fold that never ends — the slot
+/// held here — made it wait without end. With `LUCIVY_DICT_WAIT_MS=500`, the search answers within its bound with an
+/// error that names the fold it waited for.
+#[test]
+fn a_search_waits_for_a_fold_at_most_its_bound_then_says_so() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-fold-bound");
+    let path = dir.path().to_str().unwrap().to_string();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let index = ShardedHandle::create(&path, &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a heron by the weir" })).unwrap();
+    index.commit().unwrap();
+    let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
+    fold.wait_settled();
+    std::env::set_var("LUCIVY_DICT_WAIT_MS", "500");
+    assert!(fold.begin(), "the fold slot is free");
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let answered = std::thread::scope(|s| {
+        s.spawn(|| {
+            let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "heron" })).unwrap();
+            let _ = answer_tx.send(index.search(&q, 10, None).map(|r| r.len()));
+        });
+        let answered = answer_rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Whatever came, the slot goes, so that a search still waiting ends.
+        fold.finish();
+        answered
+    });
+    std::env::remove_var("LUCIVY_DICT_WAIT_MS");
+    eprintln!("the search, the fold never ending: {answered:?} after {:?}", started.elapsed());
+    let answer = answered.expect("the search answers within its bound instead of waiting without end");
+    let error = answer.expect_err("an error, not results walked over pairs that never fold");
+    assert!(error.contains("still runs"), "the error says the fold it waited for: {error}");
+    index.close().unwrap();
+}
