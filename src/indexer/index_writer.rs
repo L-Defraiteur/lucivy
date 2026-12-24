@@ -932,6 +932,16 @@ impl<D: Document> Drop for IndexWriter<D> {
         self.segment_updater.kill();
         // Shutdown all workers via pool broadcast.
         let _ = self.worker_pool.broadcast(|| IndexerShutdownMsg.into_envelope());
+        // And wait for them to stop (24 December 2026, review of `22a6128`): a worker still indexing the documents
+        // of a writer dropped without a commit minted their words in the dictionary a new writer had just opened;
+        // that writer then met them as minted already, and nobody wrote their texts. Never inside an actor handler,
+        // where a wait is refused.
+        if !luciole::scheduler::in_actor_handler() {
+            let scheduler = crate::actor::scheduler::global_scheduler();
+            for i in 0..self.worker_pool.len() {
+                let _ = self.worker_pool.worker(i).wait_stopped(scheduler, "drop_index_writer");
+            }
+        }
     }
 }
 
