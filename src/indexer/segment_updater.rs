@@ -80,6 +80,12 @@ pub(crate) struct SegmentUpdaterShared {
     pub(crate) segment_manager: SegmentManager,
     pub(crate) merge_policy: RwLock<Arc<dyn MergePolicy>>,
     pub(crate) killed: AtomicBool,
+    /// The last commit failed (24 December 2026, review of `fc11146`): set at its failure, cleared at the next commit
+    /// that succeeds. While set, no `meta.json` is written outside a commit — a fold, a merge, a compaction — since
+    /// it would name the segments the failed commit marked committed in RAM.
+    pub(crate) commit_refused: AtomicBool,
+    /// A commit is being handled: its own `save_metas` writes, whatever `commit_refused` says.
+    pub(crate) in_commit: AtomicBool,
     #[allow(dead_code)]
     pub(crate) stamper: Stamper,
     pub(crate) event_bus: Arc<EventBus<IndexEvent>>,
@@ -95,6 +101,10 @@ impl SegmentUpdaterShared {
         opstamp: Opstamp,
         commit_message: Option<String>,
     ) -> crate::Result<()> {
+        if self.commit_refused.load(Ordering::Acquire) && !self.in_commit.load(Ordering::Acquire) {
+            info!("meta.json not written outside a commit: the last commit failed, and was not followed by one");
+            return Ok(());
+        }
         if self.is_alive() {
             let index = &self.index;
             let directory = index.directory();
@@ -369,6 +379,8 @@ impl SegmentUpdater {
             segment_manager,
             merge_policy: RwLock::new(Arc::new(DefaultMergePolicy::default())),
             killed: AtomicBool::new(false),
+            commit_refused: AtomicBool::new(false),
+            in_commit: AtomicBool::new(false),
             stamper,
             event_bus: Arc::new(EventBus::new()),
             pending_merge_tasks: std::sync::atomic::AtomicUsize::new(0),
