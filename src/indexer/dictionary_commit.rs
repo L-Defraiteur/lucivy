@@ -35,7 +35,7 @@ use std::sync::Arc;
 use crate::directory::error::LockError;
 use crate::directory::{Directory, Lock, META_LOCK};
 use crate::index::Index;
-use crate::suffix_fst::dictionary::{decode_minted_texts, find_pair, pair_file_names, DICTIONARY_SFX_VERSION, SfxDictionary, LEGACY_MINTED_SFX_EXT, LEGACY_MINTED_TEXTS_EXT, MINTED_SFX_EXT, MINTED_TEXTS_EXT};
+use crate::suffix_fst::dictionary::{decode_minted_texts, find_pair_checked, open_part, pair_file_names, DICTIONARY_SFX_VERSION, SfxDictionary, LEGACY_MINTED_SFX_EXT, LEGACY_MINTED_TEXTS_EXT, MINTED_SFX_EXT, MINTED_TEXTS_EXT};
 use crate::suffix_fst::dictionary_compact::{choose_compaction, compact_generations, compact_parts, compact_parts_keeping, generation_bytes, generation_sfx_bytes, remove_leftovers, write_generation};
 use crate::suffix_fst::termtexts_v3::TermTextsReaderV3;
 use common::OwnedBytes;
@@ -102,8 +102,18 @@ pub(crate) fn fold_new_texts(
         for &field_id in meta.sfx_field_ids() {
             // The current name, or the one before 4.3 (a segment written by
             // an older writer and folded by this one).
-            let Some((legacy, slice)) = segment.open_read_custom(&format!("{field_id}.{MINTED_TEXTS_EXT}")).ok().map(|s| (false, s))
-                .or_else(|| segment.open_read_custom(&format!("{field_id}.{LEGACY_MINTED_TEXTS_EXT}")).ok().map(|s| (true, s))) else { continue };
+            // Only "absent" means no texts minted here; any other error to read them stops the commit.
+            let read = |ext: &str| -> crate::Result<Option<crate::directory::FileSlice>> {
+                match segment.open_read_custom(&format!("{field_id}.{ext}")) {
+                    Ok(slice) => Ok(Some(slice)),
+                    Err(crate::directory::error::OpenReadError::FileDoesNotExist(_)) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            };
+            let Some((legacy, slice)) = (match read(MINTED_TEXTS_EXT)? {
+                Some(s) => Some((false, s)),
+                None => read(LEGACY_MINTED_TEXTS_EXT)?.map(|s| (true, s)),
+            }) else { continue };
             let texts = slice.read_bytes()?;
             let Some(reader) = TermTextsReaderV3::open(&texts) else { continue };
             if reader.num_terms() == 0 { continue; }
@@ -240,14 +250,28 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
     let mut next_generation = snapshot.next_generation.max(1);
     let generation = next_generation;
     next_generation += 1;
+    // A pending pair absent in every field is gone, not empty (a segment is named pending only for a pair it
+    // minted): stop the fold, the pair stays named, the readers say it is missing.
+    for uuid in &snapshot.pending_segments {
+        let mut any = false;
+        for &field_id in &field_ids {
+            any |= find_pair_checked(directory, uuid, field_id)?.is_some();
+        }
+        if !any {
+            return Err(crate::LucivyError::SystemError(format!(
+                "dictionary fold: the pending pair of segment {uuid} is in no field: it stays pending")));
+        }
+    }
     remove_leftovers(directory, generation, &field_ids)?;
     let mut texts_folded: u32 = 0;
     for &field_id in &field_ids {
         let mut sfx_parts: Vec<OwnedBytes> = Vec::new();
         let mut termtexts_parts: Vec<OwnedBytes> = Vec::new();
         for uuid in &snapshot.pending_segments {
-            let Some((sfx_path, texts_path)) = find_pair(directory, uuid, field_id) else { continue };
-            let (Ok(sfx), Ok(termtexts)) = (directory.open_read(&sfx_path), directory.open_read(&texts_path)) else { continue };
+            // Only an absent pair is skipped (a segment that minted nothing in this field); a pair the directory
+            // cannot read stops the fold, and stays pending (24 December 2026).
+            let Some((sfx_path, texts_path)) = find_pair_checked(directory, uuid, field_id)? else { continue };
+            let Some((sfx, termtexts)) = open_part(directory, &sfx_path, &texts_path)? else { continue };
             sfx_parts.push(sfx.read_bytes()?);
             termtexts_parts.push(termtexts.read_bytes()?);
         }
@@ -367,9 +391,9 @@ pub(crate) fn compact_dead_texts(
         let mut sfx_parts: Vec<OwnedBytes> = Vec::new();
         let mut termtexts_parts: Vec<OwnedBytes> = Vec::new();
         for &g in &snapshot.generations {
-            let sfx = directory.open_read(std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "sfx")));
-            let texts = directory.open_read(std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "termtexts")));
-            let (Ok(sfx), Ok(texts)) = (sfx, texts) else { continue };
+            let Some((sfx, texts)) = open_part(directory,
+                std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "sfx")),
+                std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "termtexts")))? else { continue };
             let texts = texts.read_bytes()?;
             if let Some(r) = TermTextsReaderV3::open(texts.as_slice()) {
                 report.texts_before += r.num_terms() as u64;
