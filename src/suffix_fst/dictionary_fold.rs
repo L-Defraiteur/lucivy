@@ -36,6 +36,8 @@ pub struct DictionaryFold {
     /// writer can hold a dictionary ahead of the disk. Read and changed under
     /// the meta lock.
     writers: std::sync::atomic::AtomicUsize,
+    /// A search passed its bound waiting for the running fold and said so (once per fold; cleared by `finish`).
+    wait_bound_said: std::sync::atomic::AtomicBool,
     /// The first generation number no fold or compaction of this index has written yet, in this process (24 December
     /// 2026, review of `fc11146`, E3): a number is never written twice, even when a rollback or a revert takes the
     /// meta's `next_generation` back below it — the former files would still be mapped under the same name.
@@ -135,8 +137,15 @@ impl DictionaryFold {
         self.inner.lock().unwrap().changed = true;
     }
 
+    /// Whether this is the first search to pass its bound waiting for the running fold: it says so, the next ones do
+    /// not, until the fold ends.
+    pub fn first_to_pass_the_wait_bound(&self) -> bool {
+        !self.wait_bound_said.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Release the fold slot and wake the waiters.
     pub fn finish(&self) {
+        self.wait_bound_said.store(false, std::sync::atomic::Ordering::Release);
         self.inner.lock().unwrap().in_flight = false;
         self.done.notify_all();
     }
