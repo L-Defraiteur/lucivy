@@ -19,13 +19,17 @@ name: build
 on:
   pull_request:
     branches: [main]
-    # Texts only build nothing (24 December 2026): `*.md` and `docs/`, but the texts the code reads (the docs a
-    # lucivy-core test includes, see `.github/scripts/only-texts.sh`) and the declared readmes still build.
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '!docs/13-09-2026/**'
-      - '!docs/19-mars-2026/11-plan-observabilite-avancee-luciole.md'
+    # Texts only build nothing (24 December 2026): `*.md` and `docs/` are left out, but the texts the code reads (the
+    # docs lucivy-core tests include; `.github/scripts/only-texts.sh` is the reference, this list follows it) still
+    # build. A `paths` filter, not `paths-ignore`: GitHub honours `!` and the order of the patterns only in `paths`, the
+    # last matching pattern deciding. The declared readmes are left out here; deleting one fails `crates as installed`
+    # in ci.yml, which only-texts.sh counts as code.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - 'docs/13-09-2026/**'
+      - 'docs/19-mars-2026/11-plan-observabilite-avancee-luciole.md'
   workflow_call:
   workflow_dispatch:
 

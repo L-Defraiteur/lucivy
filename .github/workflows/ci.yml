@@ -36,6 +36,7 @@ jobs:
       - name: Whether the change is texts only
         id: which
         env:
+          ONLY_TEXTS_EVENT: ${{ github.event_name }}
           ONLY_TEXTS_REF: ${{ github.ref }}
           ONLY_TEXTS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           ONLY_TEXTS_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -216,17 +217,22 @@ jobs:
           tags=$'v4.6.3\nv4.7.0\nv4.7.1'
           [ "$(RELEASE_CHANNEL_TAGS=$tags bash "$S" make-latest v4.6.99)" = false ]
           [ "$(RELEASE_CHANNEL_TAGS=$tags$'\nv4.99.0' bash "$S" make-latest v4.99.0)" = true ]
-      - name: Texts only run nothing; texts with code, a text the code reads, a deleted readme, a tag or a first push run everything
+      - name: Texts only run nothing; texts with code, a text the code reads, a deleted readme, a push outside main, a tag or a first push run everything
         run: |
           set -euo pipefail
           S="$GITHUB_WORKSPACE/.github/scripts/only-texts.sh"
           repo=$(mktemp -d)
           g() { git -C "$repo" -c user.email=ci@example.invalid -c user.name=ci "$@"; }
           mkdir -p "$repo/orchard/src" "$repo/orchard/tests" "$repo/docs/notes"
+          mkdir -p "$repo/grove/src"; printf '[package]\nname = "grove"\nreadme = "README.md"\n' > "$repo/grove/Cargo.toml"; echo "# Grove" > "$repo/grove/README.md"; echo "pub fn f() {}" > "$repo/grove/src/lib.rs"
           printf '[package]\nname = "orchard"\nreadme = "README.md"\n' > "$repo/orchard/Cargo.toml"
           echo "# Orchard" > "$repo/orchard/README.md"
           echo "pub fn pears() {}" > "$repo/orchard/src/lib.rs"
           printf 'const T: &str = include_str!("../../docs/notes/pears.md");\n' > "$repo/orchard/tests/read.rs"
+          printf 'pub const R: &str = include_str!("../README.md");\n' >> "$repo/orchard/src/lib.rs"
+          mkdir -p "$repo/docs/data"; echo "1,2" > "$repo/docs/data/plums.csv"
+          printf 'const C: &str = include_str!("../../docs/data/plums.csv");\n' >> "$repo/orchard/tests/read.rs"
+          echo "pears" > "$repo/docs/notes/quinces.csv"
           echo "pears" > "$repo/docs/notes/pears.md"; echo "apples" > "$repo/docs/notes/apples.md"; echo "# top" > "$repo/GUIDE.md"
           g init -q; g add -A; g commit -q -m base; base=$(g rev-parse HEAD)
           check() { # <expected> <label> <files to touch...>
@@ -241,10 +247,17 @@ jobs:
           check true  "texts only" docs/notes/apples.md GUIDE.md
           check false "texts and code" docs/notes/apples.md orchard/src/lib.rs
           check false "a doc the code reads" docs/notes/pears.md
-          check true  "a readme a crate declares, rewritten" orchard/README.md
-          g checkout -q --detach "$base"; g rm -q orchard/README.md; g commit -q -m "drop the readme"
+          check false "a readme the code includes by a crate-relative path" orchard/README.md
+          check false "a file of docs/ that is no .md, read by the code" docs/data/plums.csv
+          check true  "a file of docs/ that is no .md, read by nothing" docs/notes/quinces.csv
+          check true  "a readme a crate declares, rewritten" grove/README.md
+          g checkout -q --detach "$base"; g rm -q grove/README.md; g commit -q -m "drop the readme"
           got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a readme a crate declares, deleted: $got"
           got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=0000000000000000000000000000000000000000 ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "first push of a branch: $got"
+          g checkout -q --detach "$base"; echo "pub fn plums() {}" >> "$repo/grove/src/lib.rs"; g commit -q -am "code on a version branch"; code_push=$(g rev-parse HEAD)
+          echo "more" >> "$repo/GUIDE.md"; g commit -q -am "a text two minutes later"
+          got=$(cd "$repo" && ONLY_TEXTS_EVENT=push ONLY_TEXTS_REF=refs/heads/9.9-version ONLY_TEXTS_BASE=$code_push ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ] || { echo "a push to a version branch said $got"; exit 1; }; echo "a push outside main, a text after a code push: $got"
+          got=$(cd "$repo" && ONLY_TEXTS_EVENT=push ONLY_TEXTS_REF=refs/heads/main ONLY_TEXTS_BASE=$code_push ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = true ]; echo "a push to main, texts only since the last push: $got"
           got=$(cd "$repo" && ONLY_TEXTS_REF=refs/tags/v9.9.1 ONLY_TEXTS_BASE=$base ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a tag: $got"
           got=$(cd "$repo" && ONLY_TEXTS_REF=refs/heads/topic ONLY_TEXTS_BASE=deadbeef ONLY_TEXTS_HEAD=HEAD bash "$S" 2>/dev/null); [ "$got" = false ]; echo "a base not in the history: $got"
       - name: The release's text is the annotated tag's message, a lightweight tag or a blank message stops it
