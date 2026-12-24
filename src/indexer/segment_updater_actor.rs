@@ -223,6 +223,8 @@ impl SegmentUpdaterState {
         // A shard dictionary folds the new segments' texts into its next
         // generation first, so that the meta.json this commit writes names it.
         super::dictionary_commit::fold_new_texts(&self.shared, self_ref.clone())?;
+        // Test door: what happens between the dictionary swapped in RAM with the new pairs and the meta.json naming them.
+        crate::fail_point!("commit::after_fold_new_texts");
 
         // Phase 1: commit without merges (fast — just save_metas).
         let mut dag = super::commit_dag::build_commit_dag(

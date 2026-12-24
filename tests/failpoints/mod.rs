@@ -640,3 +640,84 @@ fn test_failpoints_a_reader_across_a_fold_of_a_writer_that_ignores_the_meta_lock
     }
     Ok(())
 }
+
+/// **A reload of the writer's own index between the commit's swap of the dictionary and its `meta.json` loses no
+/// word, not even after a reopen** (24 December 2026). `fold_new_texts` swaps the live dictionary in RAM for one that
+/// names the new segment's pair, without moving `next_generation`; `save_metas` writes it later, from that live
+/// dictionary. A reload in between, on the same `Index`, reads the `meta.json` of before: the guard against a
+/// dictionary ahead of the disk looks at `next_generation` only, so the dictionary may be reopened without the new
+/// pair, the commit then writes a meta that does not name it, and `delete_consumed_pairs` deletes it. The door
+/// `commit::after_fold_new_texts` holds the commit there while the reader of the same index reloads; a fold already
+/// running (the slot held here) does not take the pair either.
+#[test]
+fn test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word() -> ld_lucivy::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+    use ld_lucivy::ReloadPolicy;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a fox crosses the frozen field"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let reader: ld_lucivy::IndexReader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
+    let meta_json = |index: &Index| -> ld_lucivy::Result<Option<ld_lucivy::index::SfxDictionaryMeta>> {
+        let bytes = index.directory().atomic_read(Path::new("meta.json")).unwrap();
+        Ok(index.parse_metas(&String::from_utf8(bytes).unwrap())?.sfx_dictionary)
+    };
+
+    // A fold already running: the commit names its pair as pending and starts none.
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback("commit::after_fold_new_texts", move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    let committer = std::thread::spawn(move || -> ld_lucivy::Result<IndexWriter> {
+        writer.add_document(doc!(text => "larkspurveil on the garden wall"))?;
+        writer.commit()?;
+        Ok(writer)
+    });
+    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the commit reached the door");
+    eprintln!("commit held after fold_new_texts: the live dictionary names {:?}; meta.json names {:?}",
+        index.sfx_dictionary().map(|d| d.meta().clone()), meta_json(&index)?);
+    reader.reload()?;
+    eprintln!("after the reload of the same index: the live dictionary names {:?}", index.sfx_dictionary().map(|d| d.meta().clone()));
+    release_tx.send(()).unwrap();
+    let writer = committer.join().unwrap()?;
+    fail::remove("commit::after_fold_new_texts");
+    index.dictionary_fold().finish();
+    eprintln!("after the commit: meta.json names {:?}", meta_json(&index)?);
+
+    reader.reload()?;
+    let query = ContainsQueryV3::new(text, "larkspurveil".to_string());
+    let found_here = reader.searcher().search(&query, &Count)?;
+    let (minted, missing) = dictionary_holes(&index, text);
+    eprintln!("same index, after the commit and a reload: {found_here} document(s) found; dictionary {missing} of {minted} minted ids without a text");
+    drop(reader);
+    drop(writer);
+    drop(index);
+
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
+    let (minted, missing) = dictionary_holes(&reopened, text);
+    eprintln!("index reopened: {found_reopened} document(s) found; dictionary {missing} of {minted} minted ids without a text; meta {:?}",
+        reopened.sfx_dictionary().map(|d| d.meta().clone()));
+    assert_eq!(found_here, 1, "the word of the commit is found on the same index");
+    assert_eq!(found_reopened, 1, "and after a reopen: no word lost on disk");
+    Ok(())
+}
