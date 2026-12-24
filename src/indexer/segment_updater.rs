@@ -104,6 +104,11 @@ impl SegmentUpdaterShared {
             // meta.json after a background merge or dictionary fold could
             // reorder them — and a searcher's document addresses with them.
             committed_segment_metas.sort_by_key(|segment_meta| (-(segment_meta.max_doc() as i32), segment_meta.id().uuid_string()));
+            // Debug builds: the segments this meta adds must find every id their `.gmap` cites in the dictionary it
+            // names (24 December 2026: a reload between a commit's swap and this write reopened the dictionary
+            // without the new pairs, and this meta was written without them, `next_ids` counting their ids).
+            #[cfg(debug_assertions)]
+            self.check_new_segments_have_their_texts(&committed_segment_metas)?;
             let index_meta = IndexMeta {
                 index_settings: index.settings().clone(),
                 segments: committed_segment_metas,
@@ -114,6 +119,37 @@ impl SegmentUpdaterShared {
             };
             save_metas(&index_meta, directory.box_clone().borrow_mut())?;
             self.store_meta(&index_meta);
+        }
+        Ok(())
+    }
+
+    /// Debug builds, a shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the
+    /// last meta written did not have and whose `.gmap` cites an id no part of the live dictionary holds a text for.
+    #[cfg(debug_assertions)]
+    fn check_new_segments_have_their_texts(&self, segments: &[SegmentMeta]) -> crate::Result<()> {
+        let index = &self.index;
+        if index.settings().sfx_version != crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION {
+            return Ok(());
+        }
+        let Some(dictionary) = index.sfx_dictionary() else { return Ok(()) };
+        let before: HashSet<SegmentId> = self.load_meta().segments.iter().map(|m| m.id()).collect();
+        for meta in segments.iter().filter(|m| !before.contains(&m.id())) {
+            // The `.gmap` file itself, not a `SegmentReader`: this runs in the updater's handler, where opening a
+            // reader may wait on the scheduler.
+            let segment = index.segment(meta.clone());
+            for &field_id in meta.sfx_field_ids() {
+                let Ok(file) = segment.open_read_custom(&format!("{field_id}.gmap")) else { continue };
+                let bytes = file.read_bytes()?;
+                let Some(gmap) = crate::suffix_fst::gmap::GmapReader::open(bytes.as_slice()) else { continue };
+                let texts = dictionary.field(field_id).and_then(|f| f.termtexts_reader());
+                let missing = gmap.iter().filter(|&id| !texts.as_ref().is_some_and(|t| t.text(id).is_some())).count();
+                if missing > 0 {
+                    return Err(LucivyError::SystemError(format!(
+                        "meta.json about to name segment {} whose .gmap cites {missing} id(s) of field {} that no part \
+                         of the live dictionary {:?} holds a text for: their words would be lost",
+                        meta.id().uuid_string(), field_id, dictionary.meta())));
+                }
+            }
         }
         Ok(())
     }
