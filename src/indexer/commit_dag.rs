@@ -435,10 +435,12 @@ impl Node for GCNode {
     }
     fn execute(&mut self, ctx: &mut NodeContext) -> Result<(), String> {
         // Test door: a collection that fails after the meta was written.
-        let collected = (|| -> crate::Result<crate::directory::GarbageCollectionResult> {
+        // A named closure: the door's `return` must give its failure to `collected`, never leave `execute`.
+        let collect = || -> crate::Result<crate::directory::GarbageCollectionResult> {
             crate::fail_point!("gc::fail", |_| Err(crate::LucivyError::SystemError("injected collection failure".into())));
             super::segment_updater::garbage_collect_files(&self.shared)
-        })();
+        };
+        let collected = collect();
         // After save: the meta is written, the commit is done (24 December 2026, review of `a6d7a80`, G1 bis). A
         // collection that fails — a full disk, an I/O error on the lock — is said in the log, and collects next time.
         match collected {
