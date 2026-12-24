@@ -538,14 +538,20 @@ impl Index {
         // Ahead of the disk the other way (24 December 2026): a commit's
         // `fold_new_texts` swapped in a dictionary naming every part the disk
         // names plus the new segments' pairs, `next_generation` unchanged, and
-        // its `save_metas` has not run yet. Reopened from the older meta, the
-        // live dictionary lost those pairs, the commit wrote a meta without
-        // them and deleted them as consumed: their words were lost on disk.
-        // Keep what we hold.
+        // its `save_metas` has not run yet; or the writer minted ids the disk
+        // does not count yet. Reopened from the older meta, the live
+        // dictionary lost those pairs, the commit wrote a meta without them
+        // and deleted them as consumed: their words were lost on disk. Keep
+        // what we hold. A reader of another process is never ahead so: its
+        // parts and its ids come from an older meta, which the disk's
+        // contains. (A revert to an older meta goes through
+        // `reload_sfx_dictionary`, which opens afresh whatever this keeps.)
         if held.as_ref().is_some_and(|d| {
             let held = d.meta();
-            wanted.generations.iter().all(|g| held.generations.contains(g))
-                && wanted.pending_segments.iter().all(|u| held.pending_segments.contains(u))
+            let superset = wanted.generations.iter().all(|g| held.generations.contains(g))
+                && wanted.pending_segments.iter().all(|u| held.pending_segments.contains(u));
+            let minted_more = d.next_ids().iter().any(|(f, &n)| n > wanted.next_ids.get(f).copied().unwrap_or(0));
+            superset || minted_more
         }) {
             return Ok(());
         }
