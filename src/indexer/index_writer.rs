@@ -314,6 +314,10 @@ impl<D: Document> IndexWriter<D> {
         // ends, then the dictionary is opened afresh from `meta.json`. Kept, the former state misled the new writer:
         // a word a dropped writer minted came back as minted already and nobody wrote its text; a handle behind the
         // disk gave again the ids another writer had given.
+        // The writer is marked alive first (review of `fc11146`, E1): a search that read the meta of before and opens
+        // its dictionary while this writer starts then leaves the dictionary alone, instead of putting back the one it
+        // read, which the next commit would write.
+        let writer_mark = crate::suffix_fst::dictionary_fold::WriterMark::new(index.dictionary_fold().clone());
         index.dictionary_fold().wait_idle();
         index.reload_sfx_dictionary()?;
         // Test door: what happens between the new writer's dictionary opened from the disk and the rest of its start.
@@ -350,7 +354,7 @@ impl<D: Document> IndexWriter<D> {
 
         Ok(Self {
             _directory_lock: Some(directory_lock),
-            _writer_mark: crate::suffix_fst::dictionary_fold::WriterMark::new(index.dictionary_fold().clone()),
+            _writer_mark: writer_mark,
             options: options.clone(),
             index: index.clone(),
             worker_pool,
