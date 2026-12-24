@@ -714,6 +714,8 @@ impl Index {
         // `open_segment_readers` holds the meta lock across both.
         crate::fail_point!("Index::load_metas#before_dictionary");
         if self.refresh_sfx_dictionary(&metas).is_ok() {
+            // Test door: the dictionary of the meta read is refreshed (a witness signals it, then lets a held commit go).
+            crate::fail_point!("Index::load_metas#after_dictionary");
             return Ok(metas);
         }
         // A part the meta named is gone: a writer that does not wait for the meta lock (an older lucivy, in another
