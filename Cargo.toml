@@ -190,6 +190,11 @@ name = "failpoints"
 path = "tests/failpoints/mod.rs"
 required-features = ["failpoints"]
 
+# Read-only diagnostic: the word ids of a shard dictionary without a text.
+[[example]]
+name = "count_dictionary_ids_without_text"
+required-features = ["mmap"]
+
 [[bench]]
 name = "analyzer"
 harness = false
