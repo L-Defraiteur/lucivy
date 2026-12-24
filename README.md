@@ -35,6 +35,26 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.7.3
+
+- **Words of the shared dictionary are no longer lost** when commits, searches, merges or reloads cross on the same
+  index (`sfx_version` 4). In some of those orders a commit could leave words without their text: the documents were
+  there, but a search no longer found them, and the loss stayed after a reopen. 4.7.3 closes every such window we
+  found; a commit that would write such a word now fails instead of writing it.
+- **An index already damaged by that loss no longer opens in silence**: opening it fails with an error that names the
+  missing dictionary file. Rebuild that index from your documents (or restore a copy taken before the damage); nothing
+  else has to change. Indexes that are whole open as they are: the form of the index does not change, and 4.7.2 still
+  opens what 4.7.3 writes.
+- **An index that opens may still have lost words before this version.** In the main loss, the `meta.json` a commit
+  wrote no longer named the texts it lost: no file is missing, the index opens without an error, and those words stay
+  unfindable. `check_dictionary()` (Rust `ShardedHandle`, Python) or `checkDictionary()` (Node.js) counts them,
+  read only; if it finds any, rebuild the index from its documents.
+- **Two new settings, both with a default that needs no change**:
+  - `IndexWriterOptions::drop_wait` (builder, default 5 s): when an `IndexWriter` is dropped, how long it waits for
+    its workers and its dictionary fold before letting go (it says so in the log past it);
+  - `LUCIVY_DICT_WAIT_MS` (environment variable read by `lucivy-core`, default 30000): how long a search waits for a dictionary fold in
+    progress; past it, it answers from the not-yet-folded texts, with the same documents, and says so once in the log.
+
 ### What's new in 4.7.2
 
 - **An older lucivy opens an index a newer one created**, when it reads its form: since 4.6.0 a new tagged index

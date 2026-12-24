@@ -8,6 +8,46 @@ Lucivy 4.8.0 — unreleased
   Python wheel, whose binary carries the engine; the crates written from scratch (`lucivy-core`, `luciole`,
   `lucistore`, `sparse-vector`) declare `Apache-2.0`. Every published package now carries `LICENSE` and `NOTICE`.
 
+Lucivy 4.7.3 — 24 December 2026
+===============================
+
+- **Fix: the words of a shard dictionary are no longer lost, nor answered for in silence, when reloads, searches,
+  folds, merges, rollbacks, reverts or deltas cross** (`sfx_version` 4). Each fix has its witness under
+  `tests/failpoints` (ld-lucivy) or `lucivy_core/tests/test_failpoints.rs`:
+  - **Only a writer can be ahead of the disk.** While an `IndexWriter` lives on an index, a reload never touches its
+    dictionary; with none, the dictionary is always the one `meta.json` names, opened afresh, under the index's meta
+    lock. A reload of the writer's own index between a commit's swap and its `meta.json` lost the commit's pairs on
+    disk; a search through `residency` did the same.
+  - The pairs a fold consumed are deleted under `META_LOCK`, tried without waiting, and only those the last written
+    `meta.json` no longer names; nothing is cleaned when that meta was not written.
+  - A part `meta.json` names and the disk lacks, or cannot read, is no longer skipped in silence: the meta is read
+    once more, then an error names the part (`SfxDictionary::missing_parts`, new). Only "the file does not exist"
+    is skipped; any other read error stops the fold, the compaction or the commit, and the pair stays pending.
+  - A new writer starts from the disk, after the former fold; the drop of a writer waits for its workers and its
+    fold at most `IndexWriterOptions::drop_wait` (5 s, new) and says so past it.
+  - A rollback kills the updater first; after a refused commit no `meta.json` is written outside a commit, and a
+    compaction or an explicit merge fails saying so. A commit that wrote its `meta.json` answers success, whatever
+    fails after (the collection, the merges of the policy), saying it in the log.
+  - `save_metas` refuses, in every build, a new segment that cites an id without a text, so that a lost word is an
+    error, never written in silence; an id a merge's source already lacked (an index damaged before) is said once in
+    the log and let through.
+  - A generation number is never written twice in a process; `MmapDirectory::delete` drops the mapping it deletes.
+  - `revert_to` and `apply_sharded_delta` write `meta.json` and reload the dictionary under `META_LOCK`.
+  - The fold slot is released whatever happens, a panic of the fold included; a search waits for a fold at most
+    `LUCIVY_DICT_WAIT_MS` (30 s), then answers over the pending pairs, the same documents.
+- **The form of an index does not change**: no change to `index_meta.rs`, `INDEX_FORMAT_VERSION`, the footers or the
+  segment components, no new file written. An index written by 4.7.2 opens as it is, and that version
+  opens what this one writes. One difference: an index that already lacks a dictionary part its `meta.json` names
+  (left by the former loss) no longer opens amputated in silence, but fails naming the part.
+- **An index that opens may still have lost words before this version**: in the main loss the written `meta.json` no
+  longer named the lost texts, so nothing is missing at opening. `ShardedHandle::check_dictionary()` (also in Python,
+  and `checkDictionary()` in Node.js; not in the C++ and browser bindings yet) counts them, read only; if it finds
+  any, rebuild the index from its documents.
+- **Known issue, not new**: when a writer is dropped or stopped while a segment is still being finished, the log may
+  show a caught panic, `cooperative wait ("pending_finalize") inside actor handler`. It comes before this version (it
+  shows on 4.7.2 unchanged); the panic is caught and nothing is lost in our tests, but the segment in progress may
+  finish after the writer's actor stopped. It is tracked in a ticket and not fixed in 4.7.3.
+
 Lucivy 4.7.2 — 23 December 2026
 ===============================
 

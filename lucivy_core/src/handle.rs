@@ -589,16 +589,37 @@ impl LucivyHandle {
     /// its cost never depends on when it runs. Off with `dictionary_wait:
     /// false` in the schema config, or `LUCIVY_DICT_WAIT=0`.
     pub fn wait_dictionary_fold(&self) {
+        if let Err(e) = self.try_wait_dictionary_fold() {
+            eprintln!("[lucivy] {e}");
+        }
+    }
+
+    /// `wait_dictionary_fold`, bounded (24 December 2026): a search waits for the fold at most
+    /// `LUCIVY_DICT_WAIT_MS` milliseconds (30 000 by default), never without end. Past the bound it answers without
+    /// the fold, walking the pending pairs as with `dictionary_wait: false` — the same documents, more slowly — and
+    /// the first search to pass it says so in the log, once per fold. (An environment variable, as
+    /// `LUCIVY_DICT_WAIT`: a field of the stored config would be refused by an older lucivy that reads it.) A pair
+    /// that cannot be read still fails the search, at its read of the dictionary.
+    pub fn try_wait_dictionary_fold(&self) -> Result<(), String> {
         let settings = self.index.settings();
         if settings.sfx_version != ld_lucivy::suffix_fst::dictionary::DICTIONARY_SFX_VERSION
             || !settings.dictionary_wait
             || std::env::var("LUCIVY_DICT_WAIT").is_ok_and(|v| v == "0")
         {
-            return;
+            return Ok(());
         }
-        if self.index.wait_dictionary_fold() {
-            let _ = self.reader.reload();
+        let bound = std::time::Duration::from_millis(
+            std::env::var("LUCIVY_DICT_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000));
+        match self.index.wait_dictionary_fold_for(bound) {
+            Ok(true) => { let _ = self.reader.reload(); }
+            Ok(false) => {}
+            Err(e) => {
+                if self.index.dictionary_fold().first_to_pass_the_wait_bound() {
+                    eprintln!("[lucivy] {e}; the searches answer meanwhile over the pending pairs, the same documents, more slowly");
+                }
+            }
         }
+        Ok(())
     }
 
     /// Search with prescan + global IDF.

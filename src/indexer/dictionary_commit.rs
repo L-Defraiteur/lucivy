@@ -32,9 +32,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::directory::Directory;
+use crate::directory::error::LockError;
+use crate::directory::{Directory, Lock, META_LOCK};
 use crate::index::Index;
-use crate::suffix_fst::dictionary::{decode_minted_texts, find_pair, pair_file_names, DICTIONARY_SFX_VERSION, SfxDictionary, LEGACY_MINTED_SFX_EXT, LEGACY_MINTED_TEXTS_EXT, MINTED_SFX_EXT, MINTED_TEXTS_EXT};
+use crate::suffix_fst::dictionary::{decode_minted_texts, find_pair_checked, open_part, pair_file_names, DICTIONARY_SFX_VERSION, SfxDictionary, LEGACY_MINTED_SFX_EXT, LEGACY_MINTED_TEXTS_EXT, MINTED_SFX_EXT, MINTED_TEXTS_EXT};
 use crate::suffix_fst::dictionary_compact::{choose_compaction, compact_generations, compact_parts, compact_parts_keeping, generation_bytes, generation_sfx_bytes, remove_leftovers, write_generation};
 use crate::suffix_fst::termtexts_v3::TermTextsReaderV3;
 use common::OwnedBytes;
@@ -101,8 +102,18 @@ pub(crate) fn fold_new_texts(
         for &field_id in meta.sfx_field_ids() {
             // The current name, or the one before 4.3 (a segment written by
             // an older writer and folded by this one).
-            let Some((legacy, slice)) = segment.open_read_custom(&format!("{field_id}.{MINTED_TEXTS_EXT}")).ok().map(|s| (false, s))
-                .or_else(|| segment.open_read_custom(&format!("{field_id}.{LEGACY_MINTED_TEXTS_EXT}")).ok().map(|s| (true, s))) else { continue };
+            // Only "absent" means no texts minted here; any other error to read them stops the commit.
+            let read = |ext: &str| -> crate::Result<Option<crate::directory::FileSlice>> {
+                match segment.open_read_custom(&format!("{field_id}.{ext}")) {
+                    Ok(slice) => Ok(Some(slice)),
+                    Err(crate::directory::error::OpenReadError::FileDoesNotExist(_)) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            };
+            let Some((legacy, slice)) = (match read(MINTED_TEXTS_EXT)? {
+                Some(s) => Some((false, s)),
+                None => read(LEGACY_MINTED_TEXTS_EXT)?.map(|s| (true, s)),
+            }) else { continue };
             let texts = slice.read_bytes()?;
             let Some(reader) = TermTextsReaderV3::open(&texts) else { continue };
             if reader.num_terms() == 0 { continue; }
@@ -142,8 +153,17 @@ pub(crate) fn fold_new_texts(
             if !meta.field_ids.contains(&f) { meta.field_ids.push(f); }
         }
         meta.field_ids.sort_unstable();
-        meta.pending_segments.extend(new_pending);
+        // Once each: a commit that failed after this swap and is played again names the same pairs again.
+        for uuid in new_pending {
+            if !meta.pending_segments.contains(&uuid) {
+                meta.pending_segments.push(uuid);
+            }
+        }
         let next = SfxDictionary::open(index.directory(), &meta, Some(&dictionary));
+        if !next.missing_parts().is_empty() {
+            return Err(crate::LucivyError::SystemError(format!(
+                "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+        }
         next.forget_committed_pending();
         index.set_sfx_dictionary(Some(Arc::new(next)));
         meta
@@ -157,8 +177,9 @@ pub(crate) fn fold_new_texts(
         fold.wait();
         meta = live_dictionary(index)?.meta().clone();
         if (sync_fold() || meta.pending_segments.len() > max_pending()) && fold.begin() {
+            let slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
             let r = fold_once(index, verbose);
-            fold.finish();
+            drop(slot);
             r?;
         }
         sync_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -190,6 +211,8 @@ pub(crate) fn run_fold(
     updater: Option<crate::actor::mailbox::ActorRef<crate::actor::envelope::Envelope>>,
 ) {
     let fold = index.dictionary_fold().clone();
+    // The slot the caller claimed, released whatever happens, a panic of the fold included.
+    let mut slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
     let verbose = crate::diag::is_verbose();
     let mut folded = false;
     loop {
@@ -215,18 +238,22 @@ pub(crate) fn run_fold(
                 reply: None,
                 local: None,
             });
-            if sent.is_err() {
-                fold.persisted();
+            if sent.is_ok() {
+                slot.persist_sent();
             }
         }
     }
-    fold.finish();
+    drop(slot);
 }
 
 /// Merge every pending pair of the live dictionary into the next generation
 /// (and compact), then swap the live dictionary. Returns false when nothing
 /// was pending.
 fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
+    // Test door: a fold that panics.
+    crate::fail_point!("fold_once::panic");
+    // Test door: a turn of the fold that fails before it reads anything.
+    crate::fail_point!("fold_once::start", |_| Err(crate::LucivyError::SystemError("injected fold failure".into())));
     let fold = index.dictionary_fold().clone();
     let directory = index.directory();
     let dictionary = live_dictionary(index)?;
@@ -236,17 +263,32 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
     }
     let t = std::time::Instant::now();
     let field_ids = snapshot.field_ids.clone();
-    let mut next_generation = snapshot.next_generation.max(1);
+    let mut next_generation = fold.first_free_generation(snapshot.next_generation.max(1));
     let generation = next_generation;
     next_generation += 1;
+    fold.served_up_to(next_generation);
+    // A pending pair absent in every field is gone, not empty (a segment is named pending only for a pair it
+    // minted): stop the fold, the pair stays named, the readers say it is missing.
+    for uuid in &snapshot.pending_segments {
+        let mut any = false;
+        for &field_id in &field_ids {
+            any |= find_pair_checked(directory, uuid, field_id)?.is_some();
+        }
+        if !any {
+            return Err(crate::LucivyError::SystemError(format!(
+                "dictionary fold: the pending pair of segment {uuid} is in no field: it stays pending")));
+        }
+    }
     remove_leftovers(directory, generation, &field_ids)?;
     let mut texts_folded: u32 = 0;
     for &field_id in &field_ids {
         let mut sfx_parts: Vec<OwnedBytes> = Vec::new();
         let mut termtexts_parts: Vec<OwnedBytes> = Vec::new();
         for uuid in &snapshot.pending_segments {
-            let Some((sfx_path, texts_path)) = find_pair(directory, uuid, field_id) else { continue };
-            let (Ok(sfx), Ok(termtexts)) = (directory.open_read(&sfx_path), directory.open_read(&texts_path)) else { continue };
+            // Only an absent pair is skipped (a segment that minted nothing in this field); a pair the directory
+            // cannot read stops the fold, and stays pending (24 December 2026).
+            let Some((sfx_path, texts_path)) = find_pair_checked(directory, uuid, field_id)? else { continue };
+            let Some((sfx, termtexts)) = open_part(directory, &sfx_path, &texts_path)? else { continue };
             sfx_parts.push(sfx.read_bytes()?);
             termtexts_parts.push(termtexts.read_bytes()?);
         }
@@ -270,6 +312,7 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         compacted = Some(merged.len());
         let compact = next_generation;
         next_generation += 1;
+        fold.served_up_to(next_generation);
         remove_leftovers(directory, compact, &field_ids)?;
         for &field_id in &field_ids {
             compact_generations(directory, &merged, field_id, compact)?;
@@ -278,6 +321,9 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         generations.push(compact);
     }
     let compact_ms = t_compact.elapsed().as_secs_f64() * 1e3;
+
+    // Test door: what happens between a fold's new generation written and its swap into the live dictionary.
+    crate::fail_point!("fold_once::before_swap");
 
     // Swap: the live meta may have gained pairs since the snapshot.
     let t_open = std::time::Instant::now();
@@ -291,6 +337,10 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         meta.pending_segments.retain(|u| !snapshot.pending_segments.contains(u));
         let live_pairs = meta.pending_segments.len();
         let next = SfxDictionary::open(directory, &meta, Some(&current));
+        if !next.missing_parts().is_empty() {
+            return Err(crate::LucivyError::SystemError(format!(
+                "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+        }
         index.set_sfx_dictionary(Some(Arc::new(next)));
         fold.mark_changed();
         live_pairs
@@ -352,10 +402,12 @@ pub(crate) fn compact_dead_texts(
     if snapshot.generations.is_empty() {
         return Ok(report);
     }
-    let mut next_generation = snapshot.next_generation.max(1);
+    let fold = index.dictionary_fold().clone();
+    let mut next_generation = fold.first_free_generation(snapshot.next_generation.max(1));
     let generation = next_generation;
     let reprieve = next_generation + 1;
     next_generation += 2;
+    fold.served_up_to(next_generation);
     remove_leftovers(directory, generation, &field_ids)?;
     remove_leftovers(directory, reprieve, &field_ids)?;
     // The reprieve of the last compaction, if a fold has not merged it away since.
@@ -366,9 +418,9 @@ pub(crate) fn compact_dead_texts(
         let mut sfx_parts: Vec<OwnedBytes> = Vec::new();
         let mut termtexts_parts: Vec<OwnedBytes> = Vec::new();
         for &g in &snapshot.generations {
-            let sfx = directory.open_read(std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "sfx")));
-            let texts = directory.open_read(std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "termtexts")));
-            let (Ok(sfx), Ok(texts)) = (sfx, texts) else { continue };
+            let Some((sfx, texts)) = open_part(directory,
+                std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "sfx")),
+                std::path::Path::new(&crate::suffix_fst::dictionary::dictionary_file_name(g, field_id, "termtexts")))? else { continue };
             let texts = texts.read_bytes()?;
             if let Some(r) = TermTextsReaderV3::open(texts.as_slice()) {
                 report.texts_before += r.num_terms() as u64;
@@ -423,6 +475,10 @@ pub(crate) fn compact_dead_texts(
     meta.reprieve_generation = Some(reprieve);
     meta.next_generation = next_generation;
     let next = SfxDictionary::open(directory, &meta, Some(&current));
+    if !next.missing_parts().is_empty() {
+        return Err(crate::LucivyError::SystemError(format!(
+            "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+    }
     for (field_id, gone) in &dropped {
         next.forget_pending_ids(*field_id, &|id| u32::try_from(id).is_ok_and(|id| gone.binary_search(&id).is_ok()));
     }
@@ -435,11 +491,32 @@ pub(crate) fn compact_dead_texts(
 /// `meta.json` just written no longer names — folded into a generation it
 /// does name. A pair still named on disk stays, whatever the live
 /// dictionary says: a crash before the next commit reopens from the disk.
+///
+/// **Under the meta lock, tried, never waited for** (24 December 2026). A
+/// reader reloading holds `META_LOCK` from its read of `meta.json` to the
+/// opening of the dictionary it names: deleted in between, a pair that meta
+/// still named was skipped, and the reader answered nothing for its words,
+/// without an error, until its next reload (ticket
+/// `2026-12-24-un-dictionnaire-ouvert-pendant-un-repli-peut-perdre-des-paires-en-silence`).
+/// A busy lock deletes nothing this turn, as the collection does
+/// (`ManagedDirectory::garbage_collect`, never blocking since 4.6.1): the
+/// pairs no meta names wait for the next call — the next commit, fold or
+/// compaction — which walks the committed segments again. A pair left so is
+/// never read: no meta names it, and only named pairs are opened.
 pub(crate) fn delete_consumed_pairs(shared: &Arc<SegmentUpdaterShared>) -> crate::Result<()> {
     let index = &shared.index;
     if index.settings().sfx_version != DICTIONARY_SFX_VERSION {
         return Ok(());
     }
+    let try_meta_lock = Lock { filepath: META_LOCK.filepath.clone(), is_blocking: false };
+    let _meta_lock = match index.directory().acquire_lock(&try_meta_lock) {
+        Ok(lock) => lock,
+        Err(LockError::LockBusy) => {
+            log::info!("Consumed dictionary pairs kept this turn: a reader holds the meta lock");
+            return Ok(());
+        }
+        Err(err) => return Err(crate::LucivyError::from(err)),
+    };
     let written = shared.load_meta();
     let Some(dict) = written.sfx_dictionary.as_ref() else { return Ok(()) };
     let mut named: HashSet<String> = dict.pending_segments.iter().cloned().collect();
@@ -451,7 +528,10 @@ pub(crate) fn delete_consumed_pairs(shared: &Arc<SegmentUpdaterShared>) -> crate
             named.extend(d.pending_segments);
         }
     }
-    for meta in shared.segment_manager.committed_segment_metas() {
+    // The segments of the meta written, not those committed in RAM (24 December 2026, review of `7741633`, F1): a
+    // segment a refused commit marked committed in RAM is not in it, its pair is pending in the live dictionary, and
+    // deleting it left a later meta naming a pair gone.
+    for meta in written.segments.iter() {
         let uuid = meta.id().uuid_string();
         if named.contains(&uuid) {
             continue;

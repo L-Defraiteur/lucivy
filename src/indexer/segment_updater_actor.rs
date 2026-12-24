@@ -223,6 +223,8 @@ impl SegmentUpdaterState {
         // A shard dictionary folds the new segments' texts into its next
         // generation first, so that the meta.json this commit writes names it.
         super::dictionary_commit::fold_new_texts(&self.shared, self_ref.clone())?;
+        // Test door: what happens between the dictionary swapped in RAM with the new pairs and the meta.json naming them.
+        crate::fail_point!("commit::after_fold_new_texts");
 
         // Phase 1: commit without merges (fast — just save_metas).
         let mut dag = super::commit_dag::build_commit_dag(
@@ -233,16 +235,31 @@ impl SegmentUpdaterState {
             true,
         ).map_err(|e| crate::LucivyError::SystemError(format!("build DAG: {e}")))?;
 
-        let dag_result = luciole::execute_dag(&mut dag, None)
-            .map_err(|e| crate::LucivyError::SystemError(format!("execute DAG: {e}")))?;
+        let dag_result = match luciole::execute_dag(&mut dag, None) {
+            Ok(r) => Some(r),
+            // Its meta.json written, the commit is done: what failed after is said, never answered as a failure, and
+            // the commit goes on (24 December 2026, G1 bis).
+            Err(e) if self.shared.committed_meta.load(std::sync::atomic::Ordering::Acquire) => {
+                warn!("commit {opstamp}: meta.json written, a step after it failed: {e}");
+                eprintln!("[segment_updater] commit {opstamp}: meta.json written, a step after it failed: {e}");
+                None
+            }
+            Err(e) => return Err(crate::LucivyError::SystemError(format!("execute DAG: {e}"))),
+        };
 
         if crate::diag::is_verbose() {
-            eprintln!("{}", dag_result.display_summary());
+            if let Some(dag_result) = &dag_result {
+                eprintln!("{}", dag_result.display_summary());
+            }
         }
 
-        // The meta.json is written: the dictionary pairs it no longer names
-        // are consumed.
-        super::dictionary_commit::delete_consumed_pairs(&self.shared)?;
+        // The meta.json is written: the commit is done (24 December 2026, review of `58a8de5`, G1). What follows —
+        // the pairs it no longer names deleted, the merges of the policy — is said in the log when it fails, and never
+        // makes the commit answer a failure: its documents are written.
+        if let Err(e) = super::dictionary_commit::delete_consumed_pairs(&self.shared) {
+            warn!("commit {opstamp}: meta.json written, the consumed pairs not deleted this time: {e}");
+            eprintln!("[segment_updater] commit {opstamp}: meta.json written, the consumed pairs not deleted this time: {e}");
+        }
 
         self.shared.event_bus.emit(IndexEvent::CommitCompleted {
             opstamp,
@@ -250,7 +267,10 @@ impl SegmentUpdaterState {
         });
 
         if let Some(self_ref) = self_ref {
-            self.policy_merges(opstamp, None, self_ref)?;
+            if let Err(e) = self.policy_merges(opstamp, None, self_ref) {
+                warn!("commit {opstamp}: meta.json written, the merges of the policy not started: {e}");
+                eprintln!("[segment_updater] commit {opstamp}: meta.json written, the merges of the policy not started: {e}");
+            }
         }
 
         Ok(opstamp)
@@ -326,6 +346,7 @@ impl SegmentUpdaterState {
         // racing the policy's) must still answer the waiter: an unanswered
         // request is a panic on its side ("actor died without replying").
         let prepare = |this: &mut Self| -> crate::Result<Vec<(MergeOperation, Vec<SegmentEntry>)>> {
+            this.refuse_merges_after_a_refused_commit()?;
             this.refuse_if_merging(&batch_ids)?;
             // Validate every operation before marking anything: a plan made
             // a moment ago can name a segment a cascade has merged away, and
@@ -373,6 +394,8 @@ impl SegmentUpdaterState {
                 let waited = t_wait.elapsed();
                 let t_run = std::time::Instant::now();
                 let result = super::commit_dag::run_merge(&shared, op, entries);
+                // Test door: what happens between a merge of the policy written and its registration by the updater.
+                crate::fail_point!("merge_task::after_run");
                 if verbose {
                     eprintln!("[merge] {sources} segments: waited {:.0} ms for a slot, ran {:.0} ms ({} merges active)",
                         waited.as_secs_f64() * 1e3, t_run.elapsed().as_secs_f64() * 1e3,
@@ -433,6 +456,8 @@ impl SegmentUpdaterState {
             _ => Ok(()),
         };
         self.shared.pending_merge_tasks.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // Test door: a batch of policy merges is registered (and its meta.json written, or not); it only signals.
+        crate::fail_point!("merges_done::after");
         r?;
         cascade
     }
@@ -462,7 +487,15 @@ impl SegmentUpdaterState {
         // generation. Like the dictionary fold and compaction, which already read the current meta.
         let _ = (opstamp, payload);
         let current = self.shared.load_meta();
-        self.shared.save_metas(current.opstamp, current.payload.clone())?;
+        // Not written (a refused commit): no collection either, and the merges are not a success — a compaction or
+        // an explicit merge that waits for them is told so.
+        if !self.shared.save_metas(current.opstamp, current.payload.clone())? {
+            if self.shared.commit_refused.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(crate::LucivyError::SystemError(
+                    "merge: meta.json not written, the last commit failed: roll back or commit first".into()));
+            }
+            return Ok(());
+        }
         let _ = garbage_collect_files(&self.shared)?;
         Ok(())
     }
@@ -474,6 +507,16 @@ impl SegmentUpdaterState {
     /// policy was wired to commit). Explicit merges that overlap a running
     /// one are refused, not queued — the caller can retry after
     /// `wait_merging_threads`, or set `NoMergePolicy` to drive merges itself.
+    /// An explicit merge or a compaction after a refused commit (24 December 2026): its `meta.json` could not be
+    /// written (`commit_refused`), and answering success would hide it. Refused before any work, saying why.
+    fn refuse_merges_after_a_refused_commit(&self) -> crate::Result<()> {
+        if self.shared.commit_refused.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(crate::LucivyError::SystemError(
+                "merge refused: the last commit failed and its meta.json was not written: roll back or commit first".into()));
+        }
+        Ok(())
+    }
+
     fn refuse_if_merging(&self, ids: &[crate::index::SegmentId]) -> crate::Result<()> {
         if let Some(id) = ids.iter().find(|id| self.merging.contains(id)) {
             return Err(crate::LucivyError::InvalidArgument(format!(
@@ -486,6 +529,7 @@ impl SegmentUpdaterState {
         &mut self,
         merge_operation: MergeOperation,
     ) -> crate::Result<()> {
+        self.refuse_merges_after_a_refused_commit()?;
         self.refuse_if_merging(merge_operation.segment_ids())?;
         let meta = self.shared.load_meta();
 
@@ -533,6 +577,8 @@ impl SegmentUpdaterState {
         if !fold.begin() {
             return refuse("a dictionary fold is running".into());
         }
+        // Released whatever happens; this compaction writes its meta.json itself.
+        let slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
         let result = (|| -> crate::Result<super::dictionary_commit::DeadTextsReport> {
             let mut live: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
             // Which segment cites what, to name the segment of a text revived from the reprieve.
@@ -575,13 +621,16 @@ impl SegmentUpdaterState {
             }
             if report.generation.is_some() {
                 let meta = self.shared.load_meta();
-                self.shared.save_metas(meta.opstamp, meta.payload.clone())?;
+                if !self.shared.save_metas(meta.opstamp, meta.payload.clone())? {
+                    return Err(crate::LucivyError::SystemError(
+                        "dictionary compaction: meta.json not written, the last commit failed: roll back or commit first".into()));
+                }
                 super::dictionary_commit::delete_consumed_pairs(&self.shared)?;
                 garbage_collect_files(&self.shared)?;
             }
             Ok(report)
         })();
-        fold.finish();
+        drop(slot);
         result
     }
 
@@ -618,7 +667,14 @@ pub(crate) fn create_segment_updater_actor(
                 .get::<crate::actor::mailbox::ActorRef<crate::actor::envelope::Envelope>>()
                 .cloned();
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
+            su.shared.committed_meta.store(false, std::sync::atomic::Ordering::Release);
+            su.shared.in_commit.store(true, std::sync::atomic::Ordering::Release);
             let result = su.handle_commit(msg.opstamp, msg.payload, self_ref);
+            su.shared.in_commit.store(false, std::sync::atomic::Ordering::Release);
+            // Refused only when its meta.json was not written: save_metas lowers the flag as it writes (G1).
+            if result.is_err() && !su.shared.committed_meta.load(std::sync::atomic::Ordering::Acquire) {
+                su.shared.commit_refused.store(true, std::sync::atomic::Ordering::Release);
+            }
             if let Some(reply) = reply {
                 match result {
                     Ok(opstamp) => reply.send(SuOpsReply { opstamp }),
@@ -769,9 +825,13 @@ pub(crate) fn create_segment_updater_actor(
         |state, _msg, _reply, _local, _ctx| {
             let su = state.get_mut::<SegmentUpdaterState>().unwrap();
             let meta = su.shared.load_meta();
+            // After a failed commit, save_metas writes nothing here (`commit_refused`): the fold's generation waits
+            // for the next commit's meta.json, and nothing is cleaned up — no pair deleted, no file collected.
             let r = su.shared.save_metas(meta.opstamp, meta.payload.clone())
-                .and_then(|()| super::dictionary_commit::delete_consumed_pairs(&su.shared))
-                .and_then(|()| garbage_collect_files(&su.shared).map(|_| ()));
+                .and_then(|wrote| if wrote {
+                    super::dictionary_commit::delete_consumed_pairs(&su.shared)
+                        .and_then(|()| garbage_collect_files(&su.shared).map(|_| ()))
+                } else { Ok(()) });
             if let Err(e) = r {
                 eprintln!("[segment_updater] persisting the folded dictionary failed: {e}");
             }
