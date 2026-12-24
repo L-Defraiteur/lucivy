@@ -195,6 +195,11 @@ required-features = ["failpoints"]
 name = "count_dictionary_ids_without_text"
 required-features = ["mmap"]
 
+# Test material: an index whose dictionary has ids without a text, made at a failpoint.
+[[example]]
+name = "make_dictionary_hole"
+required-features = ["failpoints", "mmap"]
+
 [[bench]]
 name = "analyzer"
 harness = false
