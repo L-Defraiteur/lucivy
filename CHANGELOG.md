@@ -29,6 +29,10 @@ Lucivy 4.6.7 — 24 December 2026
   segment components, no new file written. An index written by 4.6.6 opens as it is, and that version
   opens what this one writes. One difference: an index that already lacks a dictionary part its `meta.json` names
   (left by the former loss) no longer opens amputated in silence, but fails naming the part.
+- **An index that opens may still have lost words before this version**: in the main loss the written `meta.json` no
+  longer named the lost texts, so nothing is missing at opening. `ShardedHandle::check_dictionary()` (also in Python,
+  and `checkDictionary()` in Node.js; not in the C++ and browser bindings yet) counts them, read only; if it finds
+  any, rebuild the index from its documents.
 - **Known issue, not new**: when a writer is dropped or stopped while a segment is still being finished, the log may
   show a caught panic, `cooperative wait ("pending_finalize") inside actor handler`. It comes before this version (it
   shows on 4.7.2 unchanged); the panic is caught and nothing is lost in our tests, but the segment in progress may
