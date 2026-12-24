@@ -659,6 +659,8 @@ impl Index {
         let directory = ManagedDirectory::wrap(directory)?;
         let inventory = SegmentMetaInventory::default();
         let metas = load_metas(&directory, &inventory)?;
+        // Test door: what happens between reading `meta.json` and opening the shard dictionary it names.
+        crate::fail_point!("Index::open#before_dictionary");
         let index = Index::open_from_metas(directory, &metas, inventory);
         Ok(index)
     }
@@ -666,6 +668,9 @@ impl Index {
     /// Reads the index meta file from the directory.
     pub fn load_metas(&self) -> crate::Result<IndexMeta> {
         let metas = load_metas(self.directory(), &self.inventory)?;
+        // Test door: what happens between reading `meta.json` and opening the shard dictionary it names — on a reload,
+        // `open_segment_readers` holds the meta lock across both.
+        crate::fail_point!("Index::load_metas#before_dictionary");
         self.refresh_sfx_dictionary(&metas);
         Ok(metas)
     }
