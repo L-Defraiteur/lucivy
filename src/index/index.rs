@@ -478,18 +478,28 @@ impl Index {
     /// new dictionary, with no shared state of the former one (its pending table, its next ids, its caches), as an
     /// opening of the index would make it.
     pub fn reload_sfx_dictionary(&self) -> crate::Result<()> {
-        let metas = self.load_metas()?;
-        let dictionary = match &metas.sfx_dictionary {
-            Some(d) => {
-                let opened = SfxDictionary::open_with(self.directory(), d, None, LookupCacheBounds::from_settings(&metas.index_settings));
-                if !opened.missing_parts().is_empty() {
-                    return Err(missing_parts_error(opened.missing_parts()));
+        let fold = self.dictionary_fold.clone();
+        let _meta_lock = fold.lock_meta();
+        // A part the meta names and the disk lacks: the meta is read once more (a writer elsewhere replaced it).
+        let mut attempt = 0;
+        let dictionary = loop {
+            let metas = load_metas(self.directory(), &self.inventory)?;
+            let bounds = LookupCacheBounds::from_settings(&metas.index_settings);
+            match &metas.sfx_dictionary {
+                Some(d) => {
+                    let opened = SfxDictionary::open_with(self.directory(), d, None, bounds);
+                    if opened.missing_parts().is_empty() {
+                        break Some(Arc::new(opened));
+                    }
+                    attempt += 1;
+                    if attempt == 2 {
+                        return Err(missing_parts_error(opened.missing_parts()));
+                    }
                 }
-                Some(Arc::new(opened))
+                None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
+                    break Some(Arc::new(SfxDictionary::empty_with(bounds))),
+                None => break None,
             }
-            None if metas.index_settings.sfx_version == crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION =>
-                Some(Arc::new(SfxDictionary::empty_with(LookupCacheBounds::from_settings(&metas.index_settings)))),
-            None => None,
         };
         self.set_sfx_dictionary(dictionary);
         Ok(())
@@ -515,47 +525,26 @@ impl Index {
         *self.sfx_dictionary.write().unwrap() = dictionary;
     }
 
-    /// Open the generation `metas` names if it is not the one held: a reader
-    /// reloading after another process's commit, or after a delta. A part
-    /// `metas` names and the directory no longer has leaves the held
-    /// dictionary in place and comes back as `Err` (`missing_parts`): the
-    /// caller reads the meta again.
+    /// Open the dictionary `metas` names, the rule of 24 December 2026 (review of `8d635a9`): **only a writer can be
+    /// ahead of the disk**. A writer alive on this index (`WriterMark`): a reload never touches its dictionary — a
+    /// commit swapped in its new pairs before its `meta.json`, a fold its generation, and the meta read may be older.
+    /// No writer: the dictionary is always the one the disk names, opened with no state carried from the former (its
+    /// counter, its pending table), whether the disk moved on, or back. The check and the swap are made under the
+    /// meta lock, so that a reload that read the meta before a writer was made does not put back an older dictionary.
+    /// A part `metas` names and the directory no longer has leaves the held dictionary in place and comes back as
+    /// `Err` (`missing_parts`): the caller reads the meta again.
     fn refresh_sfx_dictionary(&self, metas: &IndexMeta) -> Result<(), Vec<String>> {
         let Some(wanted) = metas.sfx_dictionary.as_ref() else { return Ok(()) };
+        let fold = self.dictionary_fold.clone();
+        let _meta_lock = fold.lock_meta();
+        if fold.writer_alive() {
+            return Ok(());
+        }
         let held = self.sfx_dictionary();
-        if held.as_ref().is_some_and(|d| d.same_parts(wanted)) {
+        if held.as_ref().is_some_and(|d| d.meta() == wanted) {
             return Ok(());
         }
-        // The held dictionary is ahead of the disk: a background fold swapped
-        // it (its `next_generation` moved on) and the updater has not
-        // rewritten `meta.json` yet. Reopening from that older meta would
-        // look for the pairs the fold consumed — deleted a moment later —
-        // and serve a dictionary with no texts (measured: one search in
-        // three on a RAM shard store answered nothing). Keep what we hold.
-        if held.as_ref().is_some_and(|d| d.meta().next_generation > wanted.next_generation) {
-            return Ok(());
-        }
-        // Ahead of the disk the other way (24 December 2026): a commit's
-        // `fold_new_texts` swapped in a dictionary naming every part the disk
-        // names plus the new segments' pairs, `next_generation` unchanged, and
-        // its `save_metas` has not run yet; or the writer minted ids the disk
-        // does not count yet. Reopened from the older meta, the live
-        // dictionary lost those pairs, the commit wrote a meta without them
-        // and deleted them as consumed: their words were lost on disk. Keep
-        // what we hold. A reader of another process is never ahead so: its
-        // parts and its ids come from an older meta, which the disk's
-        // contains. (A revert to an older meta goes through
-        // `reload_sfx_dictionary`, which opens afresh whatever this keeps.)
-        if held.as_ref().is_some_and(|d| {
-            let held = d.meta();
-            let superset = wanted.generations.iter().all(|g| held.generations.contains(g))
-                && wanted.pending_segments.iter().all(|u| held.pending_segments.contains(u));
-            let minted_more = d.next_ids().iter().any(|(f, &n)| n > wanted.next_ids.get(f).copied().unwrap_or(0));
-            superset || minted_more
-        }) {
-            return Ok(());
-        }
-        let opened = SfxDictionary::open_with(&self.directory, wanted, held.as_deref(), LookupCacheBounds::from_settings(&self.settings));
+        let opened = SfxDictionary::open_with(&self.directory, wanted, None, LookupCacheBounds::from_settings(&self.settings));
         if !opened.missing_parts().is_empty() {
             return Err(opened.missing_parts().to_vec());
         }
