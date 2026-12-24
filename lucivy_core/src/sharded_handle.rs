@@ -1571,6 +1571,16 @@ impl Residency {
     }
 }
 
+/// Test door at the start of every resolution of search results (`node_ids_of`, `fetch_docs`, `search_with_docs`
+/// between its search and its reads): a witness reloads the reader there, so that a result is read after the view it
+/// was found in changed (ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`). Nothing outside a
+/// build with the test doors.
+#[inline]
+fn door_before_resolving_results() {
+    #[cfg(feature = "failpoints")]
+    fail::fail_point!("ShardedHandle::before_resolving_results");
+}
+
 // ─── Search Result ──────────────────────────────────────────────────────────
 
 /// Hit lists at least this long have their documents read in parallel by
@@ -2825,6 +2835,7 @@ impl ShardedHandle {
     /// The `_node_id` of each result, read from the fast field — no document
     /// fetch. What a host needs to join hits with its own records.
     pub fn node_ids_of(&self, results: &[ShardedSearchResult]) -> Result<Vec<u64>, String> {
+        door_before_resolving_results();
         results
             .iter()
             .map(|r| {
@@ -2861,6 +2872,7 @@ impl ShardedHandle {
         &self,
         results: &[ShardedSearchResult],
     ) -> Result<Vec<ld_lucivy::LucivyDocument>, String> {
+        door_before_resolving_results();
         let searchers: Vec<_> = self.shards.iter().map(|s| s.reader.searcher()).collect();
         let fetch_one = |r: &ShardedSearchResult| -> Result<ld_lucivy::LucivyDocument, String> {
             let searcher = searchers
@@ -2927,6 +2939,7 @@ impl ShardedHandle {
     ) -> Result<Vec<SearchHit>, String> {
         let sink = Arc::new(ld_lucivy::query::HighlightSink::new());
         let results = self.search(query_config, top_k, Some(sink.clone()))?;
+        door_before_resolving_results();
 
         let docs = self.fetch_docs(&results)?;
         results.iter().zip(docs).map(|(r, doc)| {
