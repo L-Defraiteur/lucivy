@@ -363,7 +363,10 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
     let _scenario = fail::FailScenario::setup();
     let dir = common::scratch("search-during-commit");
     let path = dir.path().to_str().unwrap().to_string();
-    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    // `dictionary_wait: false`: a search waits for no fold (the slot is held here until the commit is done, and the
+    // fold of a large commit is held at its door) and reaches its read of meta.json at once.
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "dictionary_wait": false })).unwrap();
     let index = ShardedHandle::create(&path, &config).unwrap();
     index.add_document_json(1, &serde_json::json!({ "content": "a heron over the marsh" })).unwrap();
     index.commit().unwrap();
@@ -382,11 +385,15 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
         // The search runs on its own thread: past its read of meta.json (`residency`), it waits for the shard's actor,
         // which the held commit occupies. The commit is let go as soon as the search refreshed its dictionary.
         let search = s.spawn(|| contains_nodes(&index, "heron"));
-        if refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
+        if timed_out {
             eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
+            // Let everything end, then fail: the slot this witness holds goes, so that a search waiting for it ends.
+            fold.finish();
         }
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
+        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
         let during = search.join().unwrap();
         eprintln!("a search during the held commit: {during:?}");
     });
@@ -414,7 +421,8 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
     std::env::set_var("LUCIVY_DICT_MAX_PENDING", "1");
     let dir = common::scratch("search-during-commit-fold");
     let path = dir.path().to_str().unwrap().to_string();
-    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap();
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }], "shards": 1, "dictionary_wait": false })).unwrap();
     let index = ShardedHandle::create(&path, &config).unwrap();
     let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
     // The first pair stays pending (no background fold), so that the second commit has two and folds in the commit.
@@ -433,13 +441,15 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
         reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit's fold reached the door");
         // As above: the search on its own thread, the commit let go once the search refreshed its dictionary.
         let search = s.spawn(|| contains_nodes(&index, "brackenhollow"));
-        if refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
+        if timed_out {
             eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
         }
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
         let during = search.join().unwrap();
         eprintln!("a search during the commit's fold: {during:?}");
+        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
     });
     fail::remove("Index::load_metas#after_dictionary");
     fail::remove("fold_once::before_swap");
