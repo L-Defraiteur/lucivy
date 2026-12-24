@@ -14,6 +14,10 @@ Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the
   missing dictionary file. Rebuild that index from your documents (or restore a copy taken before the damage); nothing
   else has to change. Indexes that are whole open as they are: the form of the index does not change, and 4.6.6 still
   opens what 4.6.7 writes.
+- **An index that opens may still have lost words before this version.** In the main loss, the `meta.json` a commit
+  wrote no longer named the texts it lost: no file is missing, the index opens without an error, and those words stay
+  unfindable. The check, `check_dictionary`, exists in Rust (`ShardedHandle`), Python and Node.js, not in this
+  binding yet: run it from one of those on a copy of the index; if it finds any, rebuild the index from its documents.
 - **Two new settings, both with a default that needs no change**:
   - a writer that is dropped waits up to 5 s for its workers and its dictionary fold before letting go
     (`IndexWriterOptions::drop_wait` in the Rust engine), and says so in the log past it;
