@@ -1548,12 +1548,14 @@ fn writer_after_a_late_worker(index: &Index, text: ld_lucivy::schema::Field, wor
     Ok(second)
 }
 
-/// **A word a late worker minted before the meta of a first commit is refused when a second commit cites it**
-/// (24 December 2026, review of the threshold rule). The first commit of the next writer writes `next_ids` from the
-/// shared counter, past the late worker's id: a check that judged only the ids above the last meta's `next_ids` let
-/// the second commit write the word lost. Every segment the last meta does not name is checked whole.
+/// **A word a late worker minted, taken again after a commit, is written again** (24 December 2026). A late worker
+/// of a dropped writer mints a word in the next writer's dictionary, with no pair; that writer's first commit, which
+/// does not cite it, releases the pending texts of its epoch (`forget_committed_pending`), and its second commit,
+/// which cites the word, mints it again and writes its text: the word is found after a reopen. (Written to tell
+/// apart two rules of the text check, it does not: the entry does not outlive the first commit, so under either rule
+/// nothing is lost here.)
 #[test]
-fn test_failpoints_a_word_a_late_worker_minted_before_a_first_commit_is_refused_when_a_second_cites_it() -> ld_lucivy::Result<()> {
+fn test_failpoints_a_word_a_late_worker_minted_taken_again_after_a_commit_is_written_again() -> ld_lucivy::Result<()> {
     use ld_lucivy::collector::Count;
     use ld_lucivy::directory::MmapDirectory;
     use ld_lucivy::query::ContainsQueryV3;
@@ -1604,6 +1606,7 @@ fn test_failpoints_a_refused_segment_taken_by_a_merge_stays_refused() -> ld_luci
     assert!(refused.is_err(), "the commit citing the late word is refused");
     let merged = writer.compact(1_000_000);
     eprintln!("the compaction after it: {:?}", merged.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    assert!(merged.is_err(), "the compaction after a refused commit fails, saying so: its meta.json cannot be written");
     writer.add_document(doc!(text => "a gate left open"))?;
     let after = writer.commit();
     eprintln!("the commit after the merge: {:?}", after.as_ref().map(|_| ()).map_err(|e| e.to_string()));
