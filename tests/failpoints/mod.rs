@@ -721,3 +721,102 @@ fn test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word()
     assert_eq!(found_reopened, 1, "and after a reopen: no word lost on disk");
     Ok(())
 }
+
+/// **A reader behind the disk always catches up** (24 December 2026): the guard that keeps a dictionary ahead of the
+/// disk never keeps one that is behind. A second `Index` opened at the first commit, reloaded after a later commit and
+/// its fold, takes the parts of the new `meta.json` and finds the later word; a reopen does too.
+#[test]
+fn test_failpoints_a_reader_behind_the_disk_always_catches_up() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+    use ld_lucivy::ReloadPolicy;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "an owl waits in the barn"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let behind = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let reader: ld_lucivy::IndexReader = behind.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
+
+    for words in ["quarrypeal by the chalk cliffs", "a sledge rests against the fence", "harrowmint in the far meadow"] {
+        writer.add_document(doc!(text => words))?;
+        writer.commit()?;
+        index.dictionary_fold().wait_settled();
+    }
+    let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+    reader.reload()?;
+    let held = behind.sfx_dictionary().expect("a dictionary").meta().clone();
+    let count = |reader: &ld_lucivy::IndexReader, word: &str| reader.searcher().search(&ContainsQueryV3::new(text, word.to_string()), &Count);
+    let (found_first, found_last) = (count(&reader, "quarrypeal")?, count(&reader, "harrowmint")?);
+    eprintln!("disk names {on_disk:?}; the reader behind, reloaded, holds {held:?}; found {found_first} and {found_last}");
+    assert!(held.generations == on_disk.generations && held.pending_segments == on_disk.pending_segments,
+        "the reader behind takes the parts of the new meta.json");
+    assert_eq!((found_first, found_last), (1, 1), "and finds the later words");
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found_reopened = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "harrowmint".to_string()), &Count)?;
+    eprintln!("reopened: {found_reopened} found");
+    assert_eq!(found_reopened, 1);
+    Ok(())
+}
+
+/// **A commit that fails, then a rollback, leaves no dictionary ahead of the disk and no hole in the ids**
+/// (24 December 2026). `fold_new_texts` names the commit's pair in RAM and its ids are minted; `save_metas` fails.
+/// The rollback brings the dictionary back to `meta.json`: the same parts, the same next ids, and the words written
+/// after it take the next ids with no hole, after a reopen too.
+#[test]
+fn test_failpoints_a_failed_commit_then_a_rollback_leaves_no_dictionary_ahead_and_no_hole() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "the ferry leaves at dawn"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let before = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+
+    writer.add_document(doc!(text => "brindlewort grows by the sluice"))?;
+    // No background fold: its own meta.json would commit the pair the failed commit named.
+    assert!(index.dictionary_fold().begin(), "the fold slot is free");
+    fail::cfg("save_metas", "return(error_write_failed)").unwrap();
+    let failed = writer.commit();
+    fail::remove("save_metas");
+    eprintln!("the commit: {:?}; the live dictionary names {:?}", failed.as_ref().map(|_| ()), index.sfx_dictionary().map(|d| (d.meta().clone(), d.next_ids())));
+    assert!(failed.is_err(), "the commit fails");
+    index.dictionary_fold().finish();
+    writer.rollback()?;
+    let held = index.sfx_dictionary().expect("a dictionary");
+    let on_disk = index.load_metas()?.sfx_dictionary.expect("a dictionary");
+    eprintln!("after the rollback: the live dictionary names {:?}, next ids {:?}; meta.json names {on_disk:?}", held.meta(), held.next_ids());
+    assert!(held.same_parts(&on_disk), "the rollback brings the dictionary back to meta.json");
+    assert_eq!(held.next_ids(), on_disk.next_ids, "and its next ids");
+    assert_eq!(on_disk, before, "meta.json is the one before the failed commit");
+
+    writer.add_document(doc!(text => "a lamp swings in the signal box"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let (minted, missing) = dictionary_holes(&reopened, text);
+    let searcher = reopened.reader()?.searcher();
+    let found_after = searcher.search(&ContainsQueryV3::new(text, "signal".to_string()), &Count)?;
+    let found_rolled_back = searcher.search(&ContainsQueryV3::new(text, "brindlewort".to_string()), &Count)?;
+    eprintln!("reopened: {missing} of {minted} minted ids without a text; the word after: {found_after}, the word rolled back: {found_rolled_back}");
+    assert_eq!(missing, 0, "no hole in the ids");
+    assert_eq!(found_after, 1);
+    assert_eq!(found_rolled_back, 0, "the rolled back document is gone");
+    Ok(())
+}
