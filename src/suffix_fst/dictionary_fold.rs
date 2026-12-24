@@ -42,6 +42,36 @@ pub struct DictionaryFold {
     generation_floor: std::sync::atomic::AtomicU64,
 }
 
+/// **The fold slot, released whatever happens** (24 December 2026). Made once `DictionaryFold::begin` succeeded:
+/// its drop calls `finish`, after a panic of the fold too, and `persisted` unless the write of `meta.json` the fold
+/// asked for was handed to the updater (`sent`). Without it, a fold that panicked left `in_flight` set for good, and
+/// every search of the index waited in `DictionaryFold::wait`.
+pub struct FoldSlot {
+    fold: std::sync::Arc<DictionaryFold>,
+    sent: bool,
+}
+
+impl FoldSlot {
+    /// The slot `fold.begin()` just claimed.
+    pub fn claimed(fold: std::sync::Arc<DictionaryFold>) -> Self {
+        Self { fold, sent: false }
+    }
+
+    /// The write of `meta.json` is handed to the updater, which calls `persisted` itself.
+    pub fn persist_sent(&mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for FoldSlot {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.fold.persisted();
+        }
+        self.fold.finish();
+    }
+}
+
 /// **A writer alive on an index** (24 December 2026): made by `IndexWriter::new`, dropped with the writer. While one
 /// lives, a reload never touches the dictionary (the writer's is ahead of the disk or equal to it); with none, a
 /// reload always takes the dictionary of the disk.
@@ -153,6 +183,21 @@ impl DictionaryFold {
             inner = self.done.wait_timeout(inner, deadline - now).unwrap().0;
         }
         true
+    }
+
+    /// `wait`, for `bound` at most: `None` when a fold still runs past it, else whether the live dictionary changed
+    /// since the last time this returned true (the flag is consumed).
+    pub fn wait_for(&self, bound: std::time::Duration) -> Option<bool> {
+        let deadline = std::time::Instant::now() + bound;
+        let mut inner = self.inner.lock().unwrap();
+        while inner.in_flight {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            inner = self.done.wait_timeout(inner, deadline - now).unwrap().0;
+        }
+        Some(std::mem::take(&mut inner.changed))
     }
 
     /// Block while a fold runs, and leave the "changed" flag to the searches.

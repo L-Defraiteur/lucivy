@@ -566,6 +566,8 @@ impl SegmentUpdaterState {
         if !fold.begin() {
             return refuse("a dictionary fold is running".into());
         }
+        // Released whatever happens; this compaction writes its meta.json itself.
+        let slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
         let result = (|| -> crate::Result<super::dictionary_commit::DeadTextsReport> {
             let mut live: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
             // Which segment cites what, to name the segment of a text revived from the reprieve.
@@ -617,7 +619,7 @@ impl SegmentUpdaterState {
             }
             Ok(report)
         })();
-        fold.finish();
+        drop(slot);
         result
     }
 
