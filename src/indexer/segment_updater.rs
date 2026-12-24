@@ -157,7 +157,9 @@ impl SegmentUpdaterShared {
         // live meta.json names, and any newer one — a commit writes the next
         // generation before it rewrites meta.json, and a GC can land in
         // between. Older generations are garbage.
-        let live_generation = self.index.load_metas().ok()
+        // A dictionary part gone makes `load_metas` fail: read the meta as it is, or the live generation would be
+        // collected with the rest.
+        let live_generation = self.index.load_metas().or_else(|_| self.index.read_metas()).ok()
             .and_then(|m| m.sfx_dictionary.map(|d| (d.generations.clone(), d.files())));
         if let Some((_, dict_files)) = &live_generation {
             files.extend(dict_files.iter().cloned());
