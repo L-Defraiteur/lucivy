@@ -316,6 +316,8 @@ impl<D: Document> IndexWriter<D> {
         // disk gave again the ids another writer had given.
         index.dictionary_fold().wait_idle();
         index.reload_sfx_dictionary()?;
+        // Test door: what happens between the new writer's dictionary opened from the disk and the rest of its start.
+        crate::fail_point!("IndexWriter::new#after_dictionary");
 
         let current_opstamp = index.load_metas()?.opstamp;
 
