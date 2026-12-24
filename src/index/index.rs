@@ -535,6 +535,20 @@ impl Index {
         if held.as_ref().is_some_and(|d| d.meta().next_generation > wanted.next_generation) {
             return Ok(());
         }
+        // Ahead of the disk the other way (24 December 2026): a commit's
+        // `fold_new_texts` swapped in a dictionary naming every part the disk
+        // names plus the new segments' pairs, `next_generation` unchanged, and
+        // its `save_metas` has not run yet. Reopened from the older meta, the
+        // live dictionary lost those pairs, the commit wrote a meta without
+        // them and deleted them as consumed: their words were lost on disk.
+        // Keep what we hold.
+        if held.as_ref().is_some_and(|d| {
+            let held = d.meta();
+            wanted.generations.iter().all(|g| held.generations.contains(g))
+                && wanted.pending_segments.iter().all(|u| held.pending_segments.contains(u))
+        }) {
+            return Ok(());
+        }
         let opened = SfxDictionary::open_with(&self.directory, wanted, held.as_deref(), LookupCacheBounds::from_settings(&self.settings));
         if !opened.missing_parts().is_empty() {
             return Err(opened.missing_parts().to_vec());
