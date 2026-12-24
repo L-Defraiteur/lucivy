@@ -713,12 +713,13 @@ fn no_dictionary_older_than_a_delta_is_held_once_the_delta_is_applied() {
     dst.close().unwrap();
 }
 
-/// **A search waits for a fold at most its bound, then says so** (24 December 2026). A search waits for the fold of
-/// the last commit (`wait_dictionary_folds`) so that it walks settled generations; a fold that never ends — the slot
-/// held here — made it wait without end. With `LUCIVY_DICT_WAIT_MS=500`, the search answers within its bound with an
-/// error that names the fold it waited for.
+/// **A search waits for a fold at most its bound, then answers over the pending pairs, the same documents** (24
+/// December 2026). A search waits for the fold of the last commit (`wait_dictionary_folds`) so that it walks settled
+/// generations; a fold that never ends — the slot held here — made it wait without end. With `LUCIVY_DICT_WAIT_MS=300`
+/// it answers within its bound, walking the pending pairs, and its documents are the same as after the fold. The words
+/// searched are only in a pending pair.
 #[test]
-fn a_search_waits_for_a_fold_at_most_its_bound_then_says_so() {
+fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents() {
     let _scenario = fail::FailScenario::setup();
     let dir = common::scratch("search-fold-bound");
     let path = dir.path().to_str().unwrap().to_string();
@@ -728,24 +729,33 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_says_so() {
     index.commit().unwrap();
     let fold = index.shard(0).unwrap().index.dictionary_fold().clone();
     fold.wait_settled();
-    std::env::set_var("LUCIVY_DICT_WAIT_MS", "500");
+    // The slot held: the pair of the next commit stays pending, and no fold ends.
     assert!(fold.begin(), "the fold slot is free");
+    index.add_document_json(2, &serde_json::json!({ "content": "thimblecress beside the millrace" })).unwrap();
+    index.add_document_json(3, &serde_json::json!({ "content": "thimblecress again under the bridge" })).unwrap();
+    index.commit().unwrap();
+    std::env::set_var("LUCIVY_DICT_WAIT_MS", "300");
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     let answered = std::thread::scope(|s| {
-        s.spawn(|| {
-            let q: lucivy_core::query::QueryConfig = serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "heron" })).unwrap();
-            let _ = answer_tx.send(index.search(&q, 10, None).map(|r| r.len()));
-        });
+        s.spawn(|| { let _ = answer_tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| contains_nodes(&index, "thimblecress")))); });
         let answered = answer_rx.recv_timeout(std::time::Duration::from_secs(10));
         // Whatever came, the slot goes, so that a search still waiting ends.
         fold.finish();
         answered
     });
     std::env::remove_var("LUCIVY_DICT_WAIT_MS");
-    eprintln!("the search, the fold never ending: {answered:?} after {:?}", started.elapsed());
-    let answer = answered.expect("the search answers within its bound instead of waiting without end");
-    let error = answer.expect_err("an error, not results walked over pairs that never fold");
-    assert!(error.contains("still runs"), "the error says the fold it waited for: {error}");
+    let waited = started.elapsed();
+    eprintln!("the search, the fold never ending: {:?} after {waited:?}", answered.as_ref().map(|r| r.as_ref().ok()));
+    let before = answered.expect("the search answers within its bound instead of waiting without end")
+        .expect("and answers, without an error");
+    // The fold played: a commit with a new pair folds every pending one.
+    index.add_document_json(4, &serde_json::json!({ "content": "a kettle on the range" })).unwrap();
+    index.commit().unwrap();
+    fold.wait_settled();
+    let after = contains_nodes(&index, "thimblecress");
+    eprintln!("the same search after the fold: {after:?}");
+    assert_eq!(before, vec![2, 3], "past its bound, the search finds the documents of the pending pair");
+    assert_eq!(before, after, "the same documents as after the fold");
     index.close().unwrap();
 }
