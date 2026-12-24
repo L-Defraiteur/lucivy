@@ -2,7 +2,7 @@
 name = "lucivy-columnar-inspect"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 
 [dependencies]
 lucivy = {path="../..", package="lucivy"}

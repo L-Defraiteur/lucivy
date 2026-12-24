@@ -6,7 +6,7 @@
   "files": [
     "lucivy.win32-x64-msvc.node"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0 AND MIT",
   "author": "Luciform Research",
   "repository": {
     "type": "git",

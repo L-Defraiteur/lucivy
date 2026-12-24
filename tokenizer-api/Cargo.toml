@@ -1,7 +1,7 @@
 [package]
 name = "ld-lucivy-tokenizer-api"
 version = "0.27.0"
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 edition = "2024"
 description = "Tokenizer API of lucivy"
 homepage = "https://github.com/L-Defraiteur/lucivy"

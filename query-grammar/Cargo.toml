@@ -2,7 +2,7 @@
 name = "ld-lucivy-query-grammar"
 version = "0.27.0"
 authors = ["Luciform Research <luciedefraiteur@luciformresearch.com>"]
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 categories = ["database-implementations", "data-structures"]
 description = """Search engine library"""
 homepage = "https://github.com/L-Defraiteur/lucivy"

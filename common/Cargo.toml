@@ -2,7 +2,7 @@
 name = "ld-lucivy-common"
 version = "0.27.0"
 authors = ["Luciform Research <luciedefraiteur@luciformresearch.com>"]
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 edition = "2024"
 description = "common traits and utility functions used by multiple lucivy subcrates"
 documentation = "https://docs.rs/ld-lucivy-common/"

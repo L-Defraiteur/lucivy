@@ -2,7 +2,7 @@
 name = "lucivy-core"
 version = "4.7.2"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Core library for Lucivy full-text search: schema, query, handle, tokenizer"
 authors = ["Luciform Research <luciedefraiteur@luciformresearch.com>"]
 repository = "https://github.com/L-Defraiteur/lucivy"

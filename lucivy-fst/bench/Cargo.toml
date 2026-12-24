@@ -2,7 +2,7 @@
 name = "lucivy-fst-bench"
 version = "0.1.0"
 description = "Criterion benchmark suite for lucivy-fst."
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 edition = "2021"
 publish = false
 

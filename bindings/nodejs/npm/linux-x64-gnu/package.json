@@ -6,7 +6,7 @@
   "files": [
     "lucivy.linux-x64-gnu.node"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0 AND MIT",
   "author": "Luciform Research",
   "repository": {
     "type": "git",
