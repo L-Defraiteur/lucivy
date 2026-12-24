@@ -36,6 +36,10 @@ pub struct DictionaryFold {
     /// writer can hold a dictionary ahead of the disk. Read and changed under
     /// the meta lock.
     writers: std::sync::atomic::AtomicUsize,
+    /// The first generation number no fold or compaction of this index has written yet, in this process (24 December
+    /// 2026, review of `fc11146`, E3): a number is never written twice, even when a rollback or a revert takes the
+    /// meta's `next_generation` back below it — the former files would still be mapped under the same name.
+    generation_floor: std::sync::atomic::AtomicU64,
 }
 
 /// **A writer alive on an index** (24 December 2026): made by `IndexWriter::new`, dropped with the writer. While one
@@ -67,6 +71,17 @@ impl DictionaryFold {
     /// Take the meta lock (see the field).
     pub fn lock_meta(&self) -> std::sync::MutexGuard<'_, ()> {
         self.meta_lock.lock().unwrap()
+    }
+
+    /// The first generation number to write from `from` (the meta's `next_generation`): never one already written in
+    /// this process. Call `served_up_to` as soon as the numbers are taken.
+    pub fn first_free_generation(&self, from: u64) -> u64 {
+        from.max(self.generation_floor.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// The numbers below `next` are taken: no later fold writes them.
+    pub fn served_up_to(&self, next: u64) {
+        self.generation_floor.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a writer lives on the index (`WriterMark`). Read it under the meta lock to act on it.
