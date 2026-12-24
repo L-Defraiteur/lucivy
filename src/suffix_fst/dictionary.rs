@@ -667,6 +667,8 @@ pub struct SfxDictionary {
     meta: SfxDictionaryMeta,
     fields: HashMap<u32, DictionaryField>,
     shared: Arc<DictionaryShared>,
+    /// The parts `meta` names that could not be opened (`missing_parts`).
+    missing: Vec<String>,
 }
 
 impl SfxDictionary {
@@ -689,20 +691,27 @@ impl SfxDictionary {
             None => Arc::new(DictionaryShared::new(meta.next_ids.iter().map(|(&f, &n)| (f, n)).collect(), bounds)),
         };
         let mut fields = HashMap::new();
+        // Whether some field of each part opened: a part the meta names and no
+        // field found is gone (`missing_parts`). A part may lack one field —
+        // a segment that minted nothing in it, a generation older than the
+        // field — never all of them.
+        let mut found = vec![false; meta.generations.len() + meta.pending_segments.len()];
         for &field_id in &meta.field_ids {
             let mut first_sfx = None;
             let mut sfx_parts = Vec::new();
             let mut termtexts_bytes = Vec::new();
             // The generations, then the pending segments' pairs: one part
             // each, the same shape (`SFX3` over global ids, `TTX3` with ids).
-            let generation_paths = meta.generations.iter().map(|&g| (
+            // Each part with its rank in `meta.generations` then
+            // `meta.pending_segments` (what `missing` counts).
+            let generation_paths = meta.generations.iter().enumerate().map(|(rank, &g)| (rank,
                 PathBuf::from(dictionary_file_name(g, field_id, "sfx")),
                 PathBuf::from(dictionary_file_name(g, field_id, "termtexts"))));
             // A pending pair under its current names or the ones before
             // 4.3 (`find_pair`); a segment that minted nothing in this
             // field has none.
-            let pair_paths = meta.pending_segments.iter()
-                .filter_map(|u| find_pair(directory, u, field_id));
+            let pair_paths = meta.pending_segments.iter().enumerate()
+                .filter_map(|(rank, u)| find_pair(directory, u, field_id).map(|(a, b)| (meta.generations.len() + rank, a, b)));
             // A generation's group index (`dictionary_pidx`): its `.pidx`
             // when the file is there; a generation written before the file
             // gets one built in RAM, once per process (`built_group_indexes`,
@@ -711,7 +720,7 @@ impl SfxDictionary {
             let index_sources = meta.generations.iter().map(|&g| Some(g))
                 .chain(meta.pending_segments.iter().map(|_| None));
             let mut index_parts: Vec<GroupIndexSource> = Vec::new();
-            for ((sfx_path, termtexts_path), generation) in generation_paths.chain(pair_paths).zip(index_sources) {
+            for ((rank, sfx_path, termtexts_path), generation) in generation_paths.chain(pair_paths).zip(index_sources) {
                 let sfx = directory.open_read(&sfx_path);
                 let termtexts = directory.open_read(&termtexts_path);
                 let (Ok(sfx), Ok(termtexts)) = (sfx, termtexts) else {
@@ -726,6 +735,7 @@ impl SfxDictionary {
                     }
                     continue;
                 };
+                found[rank] = true;
                 if first_sfx.is_none() { first_sfx = Some(sfx); }
                 termtexts_bytes.push(tt_bytes);
                 index_parts.push(match generation {
@@ -756,7 +766,20 @@ impl SfxDictionary {
             let sfx_reader = sfx_reader.with_memo(Arc::new(super::file_v3::FstMemo::new()));
             fields.insert(field_id, DictionaryField::new(sfx, sfx_reader, termtexts_bytes));
         }
-        Self { meta: meta.clone(), fields, shared }
+        let missing = if meta.field_ids.is_empty() { Vec::new() } else {
+            meta.generations.iter().map(|&g| format!("generation {g} ({})", dictionary_file_name(g, meta.field_ids[0], "termtexts")))
+                .chain(meta.pending_segments.iter().map(|u| format!("pending pair of segment {u}")))
+                .zip(&found).filter(|(_, &f)| !f).map(|(name, _)| name).collect()
+        };
+        Self { meta: meta.clone(), fields, shared, missing }
+    }
+
+    /// **The parts the meta names that this dictionary could not open** (24 December 2026): a generation, or a
+    /// pending pair, of which no field's files were there. Empty when every part opened. A reader that read the meta
+    /// just before a writer consumed and deleted a pair finds it gone: its words would answer nothing, without an
+    /// error. The caller reads the meta again and retries, then fails naming the part (`Index::load_metas`).
+    pub fn missing_parts(&self) -> &[String] {
+        &self.missing
     }
 
     /// The dictionary of an index that has committed nothing yet: no file,
@@ -771,6 +794,7 @@ impl SfxDictionary {
             meta: SfxDictionaryMeta { generations: Vec::new(), next_generation: 1, next_ids: Default::default(), field_ids: Vec::new(), pending_segments: Vec::new(), reprieve_generation: None },
             fields: HashMap::new(),
             shared: Arc::new(DictionaryShared::new(HashMap::new(), bounds)),
+            missing: Vec::new(),
         }
     }
 
