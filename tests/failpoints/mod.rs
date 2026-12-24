@@ -942,7 +942,6 @@ impl Directory for FlakyDirectory {
     fn atomic_write_unsynced(&self, path: &Path, data: &[u8]) -> std::io::Result<()> { self.inner.atomic_write_unsynced(path, data) }
     fn persist_pending(&self) -> std::io::Result<()> { self.inner.persist_pending() }
     fn sync_directory(&self) -> std::io::Result<()> { self.inner.sync_directory() }
-    fn defers_syncs(&self) -> bool { self.inner.defers_syncs() }
     fn acquire_lock(&self, lock: &ld_lucivy::directory::Lock) -> Result<ld_lucivy::directory::DirectoryLock, ld_lucivy::directory::error::LockError> { self.inner.acquire_lock(lock) }
     fn watch(&self, callback: ld_lucivy::directory::WatchCallback) -> ld_lucivy::Result<ld_lucivy::directory::WatchHandle> { self.inner.watch(callback) }
 }
