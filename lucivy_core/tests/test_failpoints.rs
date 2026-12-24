@@ -558,6 +558,10 @@ fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
                         let _ = contains_nodes(index, &word(k % n));
                         busy[1 + t].store(0, Ordering::SeqCst);
                         searches.fetch_add(1, Ordering::SeqCst);
+                        // A door, off unless `FAILPOINTS` arms it, e.g.
+                        // `FAILPOINTS='stress::after_a_search=5*off->1*panic(a searcher falls)'`: a searcher that
+                        // panics, to see the guard name it with its message instead of taking it for a freeze.
+                        fail::fail_point!("stress::after_a_search");
                         k += 7;
                     }
                 }
