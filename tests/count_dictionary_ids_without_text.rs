@@ -1,7 +1,7 @@
 //! The tool `examples/count_dictionary_ids_without_text.rs`, run on indexes made here: a sound index gives 0 and
 //! `ok`, a directory of shards is recognised, a held writer lock is refused, nothing is written; and, with the
 //! failpoints, an index whose commit wrote a `meta.json` without the pair of its new segment gives the words lost,
-//! the documents touched and the exit code 2.
+//! the documents touched and the exit code 2 (that index made by `examples/make_dictionary_hole.rs`).
 #![cfg(feature = "mmap")]
 
 use std::path::Path;
@@ -12,6 +12,11 @@ use ld_lucivy::{doc, Index, IndexWriter};
 #[allow(dead_code)]
 #[path = "../examples/count_dictionary_ids_without_text.rs"]
 mod tool;
+
+#[cfg(feature = "failpoints")]
+#[allow(dead_code)]
+#[path = "../examples/make_dictionary_hole.rs"]
+mod hole;
 
 /// The tool on `path`: (exit code, output).
 fn run_tool(path: &Path) -> (i32, String) {
@@ -111,76 +116,40 @@ fn a_path_that_is_no_index_is_an_error() {
     assert!(out.starts_with("erreur : "), "{out}");
 }
 
-/// **An index whose commit wrote a `meta.json` without the pair of its new segment** (the commit window of
-/// `test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word`, `tests/failpoints/mod.rs`). The
-/// same door, `commit::after_fold_new_texts`, holds the commit after `fold_new_texts` swapped in a dictionary naming
-/// the new pair; there, the live dictionary is reopened from the `meta.json` of before, with the held one as
-/// `previous`, as a reload did before the guard that now keeps a held dictionary naming every part the disk names
-/// and more. The commit then writes a `meta.json` whose `next_ids` count the new segment's ids and that names no
-/// text for them, and deletes the pair. The tool, on the reopened directory, must count those ids, the one
-/// document that holds them, and exit with 2.
+/// **The index `examples/make_dictionary_hole.rs` makes** (the door of the commit window,
+/// `commit::after_fold_new_texts`, as in `test_failpoints_a_reload_between_the_commit_swap_and_its_meta_loses_no_word`):
+/// its `meta.json` counts the ids of its second document and names no text for them. The example counts them its own
+/// way (every id below `next_ids`, as the failpoints witnesses do); the tool must find the same number among the ids
+/// a live segment cites, the one document that holds them, and exit with 2. A directory that is not empty is refused.
 #[cfg(feature = "failpoints")]
 #[test]
-fn an_index_whose_commit_lost_its_pair_gives_the_lost_ids_and_the_exit_code_2() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
-    use ld_lucivy::suffix_fst::dictionary::SfxDictionary;
-
-    let _scenario = fail::FailScenario::setup();
+fn the_hole_the_example_makes_is_found_by_the_tool_with_the_exit_code_2() {
     let dir = tempfile::tempdir().unwrap();
-    let mut builder = Schema::builder();
-    let text = builder.add_text_field("body", TEXT);
-    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
-    let index = ld_lucivy::IndexBuilder::new().schema(builder.build()).settings(settings).create_in_dir(dir.path()).unwrap();
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
-    writer.add_document(doc!(text => "a lighthouse keeper paints the railing")).unwrap();
-    writer.commit().unwrap();
-    index.dictionary_fold().wait_settled();
-
-    // A fold already running: the commit names its pair as pending and starts none.
-    assert!(index.dictionary_fold().begin(), "the fold slot is free");
-    let (reached_tx, reached_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let reached_tx = Mutex::new(reached_tx);
-    let release_rx = Mutex::new(release_rx);
-    let once = AtomicBool::new(false);
-    fail::cfg_callback("commit::after_fold_new_texts", move || {
-        if !once.swap(true, Ordering::SeqCst) {
-            reached_tx.lock().unwrap().send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
-        }
-    }).unwrap();
-    let committer = std::thread::spawn(move || -> ld_lucivy::Result<IndexWriter> {
-        writer.add_document(doc!(text => "quartzwillow gleams beneath tidepools"))?;
-        writer.commit()?;
-        Ok(writer)
-    });
-    reached_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the commit reached the door");
-
-    // At the door: the live dictionary reopened from the meta.json of before, the held one as `previous`.
-    let older = index.load_metas().unwrap().sfx_dictionary.expect("a dictionary in meta.json");
-    let held = index.sfx_dictionary().expect("a live dictionary");
-    assert!(!held.same_parts(&older), "the live dictionary names the new pair, meta.json does not yet");
-    let reopened = SfxDictionary::open(index.directory(), &older, Some(&held));
-    index.set_sfx_dictionary(Some(Arc::new(reopened)));
-
-    release_tx.send(()).unwrap();
-    let writer = committer.join().unwrap().unwrap();
-    fail::remove("commit::after_fold_new_texts");
-    index.dictionary_fold().finish();
-    index.dictionary_fold().wait_settled();
-    writer.wait_merging_threads().unwrap();
-    drop(index);
+    // `make_hole` takes the failpoints scenario itself: the tests of this file wait for one another there.
+    let mut made = Vec::new();
+    let code = hole::run(&[dir.path().to_str().unwrap().to_string()], &mut made);
+    let made = String::from_utf8(made).unwrap();
+    eprintln!("{made}");
+    assert_eq!(code, 0, "{made}");
+    let n: u64 = made.trim_end().strip_prefix("troué : ").and_then(|v| v.strip_suffix(" identifiants sans texte"))
+        .and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("the example says only how many: {made}"));
+    assert!(n > 0, "{made}");
+    assert!(!made.contains("saffronmoth") && !made.contains("otter"), "{made}");
 
     let before = snapshot(dir.path());
     let (code, out) = run_tool(dir.path());
     eprintln!("{out}");
     assert_eq!(code, 2, "{out}");
-    let verdict = out.lines().last().unwrap();
-    let lost: u64 = verdict.strip_prefix("perdu : ").and_then(|v| v.strip_suffix(" identifiants sans texte"))
-        .and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("a verdict of loss: {out}"));
-    assert!(lost > 0, "{out}");
+    assert_eq!(out.lines().last(), Some(format!("perdu : {n} identifiants sans texte").as_str()),
+        "the tool finds the {n} ids the example left without a text: {out}");
     assert!(out.contains(", 1 document(s) touché(s)"), "the one document of the lost pair is touched: {out}");
-    assert!(!out.contains("quartzwillow") && !out.contains("lighthouse"), "the tool prints numbers, never a word: {out}");
+    assert!(!out.contains("saffronmoth") && !out.contains("otter"), "the tool prints numbers, never a word: {out}");
     assert_eq!(snapshot(dir.path()), before, "the tool wrote nothing");
+
+    // The example refuses a directory that is not empty, and leaves it as it is.
+    let mut refused = Vec::new();
+    assert_eq!(hole::run(&[dir.path().to_str().unwrap().to_string()], &mut refused), 1);
+    let refused = String::from_utf8(refused).unwrap();
+    assert!(refused.contains("pas vide"), "{refused}");
+    assert_eq!(snapshot(dir.path()), before, "the example wrote nothing in a directory that is not empty");
 }
