@@ -375,6 +375,8 @@ impl SegmentUpdaterState {
                 let waited = t_wait.elapsed();
                 let t_run = std::time::Instant::now();
                 let result = super::commit_dag::run_merge(&shared, op, entries);
+                // Test door: what happens between a merge of the policy written and its registration by the updater.
+                crate::fail_point!("merge_task::after_run");
                 if verbose {
                     eprintln!("[merge] {sources} segments: waited {:.0} ms for a slot, ran {:.0} ms ({} merges active)",
                         waited.as_secs_f64() * 1e3, t_run.elapsed().as_secs_f64() * 1e3,

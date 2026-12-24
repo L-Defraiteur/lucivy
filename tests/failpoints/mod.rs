@@ -1088,3 +1088,171 @@ fn test_failpoints_a_rollback_never_commits_the_commit_it_undoes() -> ld_lucivy:
     assert_eq!(found, 0, "the rolled back document is not committed");
     Ok(())
 }
+
+/// Hold, once, the first thread named `thread` (any thread when `None`) that passes the door `name`.
+fn hold_at(name: &'static str, thread: Option<&'static str>) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = Mutex::new(reached_tx);
+    let release_rx = Mutex::new(release_rx);
+    let once = AtomicBool::new(false);
+    fail::cfg_callback(name, move || {
+        if thread.is_none_or(|t| std::thread::current().name() == Some(t)) && !once.swap(true, Ordering::SeqCst) {
+            reached_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }).unwrap();
+    (reached_rx, release_tx)
+}
+
+/// **A search that read `meta.json` before a writer is made never puts back an older dictionary** (24 December 2026,
+/// review of `fc11146`, E1). `IndexWriter::new` opens the dictionary from the disk; a search that read the meta of
+/// before, and opens its dictionary while the writer starts, saw no writer yet and put back that older dictionary,
+/// which the next commit wrote. The disk goes back here between the two (as a delta or a revert writes it): the
+/// search is held at `Index::load_metas#before_dictionary`, the writer at `IndexWriter::new#after_dictionary`.
+#[test]
+fn test_failpoints_a_search_that_read_the_meta_before_a_writer_is_made_never_puts_back_an_older_dictionary() -> ld_lucivy::Result<()> {
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a barge on the canal"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let earlier = index.directory().atomic_read(Path::new("meta.json")).unwrap();
+    writer.add_document(doc!(text => "nettlebrook by the lock keeper's house"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    drop(writer);
+    let wanted = index.parse_metas(&String::from_utf8(earlier.clone()).unwrap())?.sfx_dictionary.expect("a dictionary");
+
+    const SEARCH: &str = "search-held-at-the-door";
+    let (search_reached, search_release) = hold_at("Index::load_metas#before_dictionary", Some(SEARCH));
+    let (writer_reached, writer_release) = hold_at("IndexWriter::new#after_dictionary", None);
+    let made = std::thread::scope(|s| -> ld_lucivy::Result<IndexWriter> {
+        let search = std::thread::Builder::new().name(SEARCH.to_string()).spawn_scoped(s, || index.load_metas()).unwrap();
+        search_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the search reached its door");
+        // The disk goes back, as a delta or a revert writes it.
+        index.directory().atomic_write(Path::new("meta.json"), &earlier).unwrap();
+        let make = s.spawn(|| index.writer_with_num_threads::<ld_lucivy::LucivyDocument>(1, 20_000_000));
+        writer_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the writer reached its door");
+        search_release.send(()).unwrap();
+        search.join().unwrap()?;
+        writer_release.send(()).unwrap();
+        make.join().unwrap()
+    })?;
+    fail::remove("Index::load_metas#before_dictionary");
+    fail::remove("IndexWriter::new#after_dictionary");
+    let held = index.sfx_dictionary().expect("a dictionary").meta().clone();
+    eprintln!("meta.json went back to {wanted:?}; the new writer holds {held:?}");
+    drop(made);
+    assert!(held.generations == wanted.generations && held.pending_segments == wanted.pending_segments
+        && held.next_generation == wanted.next_generation,
+        "the new writer holds the dictionary of the disk, not the one a search read before");
+    let _ = text;
+    Ok(())
+}
+
+/// **A merge never commits a commit that was refused** (24 December 2026, review of `fc11146`, E2). A merge the
+/// policy started at a former commit finishes after a commit whose `meta.json` failed, and before the rollback: its
+/// `save_metas` wrote the segments the failed commit had marked committed in RAM. The merge is held at
+/// `merge_task::after_run` across the failed commit.
+#[test]
+fn test_failpoints_a_merge_never_commits_a_commit_that_was_refused() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    let mut policy = ld_lucivy::indexer::LogMergePolicy::default();
+    policy.set_min_num_segments(2);
+    writer.set_merge_policy(Box::new(policy));
+    writer.add_document(doc!(text => "a gate in the hedge"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+
+    let (merge_reached, merge_release) = hold_at("merge_task::after_run", None);
+    writer.add_document(doc!(text => "a well behind the chapel"))?;
+    writer.commit()?;
+    merge_reached.recv_timeout(std::time::Duration::from_secs(30)).expect("the policy's merge reached its door");
+    index.dictionary_fold().wait_settled();
+    let before = index.load_metas()?;
+
+    writer.add_document(doc!(text => "saltmarrow under the pier"))?;
+    fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
+    assert!(writer.commit().is_err(), "the commit fails");
+    merge_release.send(()).unwrap();
+    // The merge registers and writes meta.json, as it would before a rollback.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    fail::remove("merge_task::after_run");
+    let written = index.load_metas()?;
+    writer.rollback()?;
+    fail::remove("save_metas");
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found = reopened.reader()?.searcher().search(&ContainsQueryV3::new(text, "saltmarrow".to_string()), &Count)?;
+    eprintln!("before the refused commit: {} document(s); written by the merge after it: {}; the refused word after a reopen: {found}",
+        before.segments.iter().map(|s| s.num_docs()).sum::<u32>(), written.segments.iter().map(|s| s.num_docs()).sum::<u32>());
+    assert_eq!(found, 0, "the refused commit is not committed by the merge");
+    Ok(())
+}
+
+/// **A generation number used again never serves the former bytes** (24 December 2026, review of `fc11146`, E3). A
+/// fold of a commit that failed wrote its generation `g`; after the rollback the disk names `g` as the next one, and
+/// the commit played again wrote `g` again, other words in it. `MmapDirectory` kept the former file mapped under the
+/// name, while the dictionary of before was still held: the new words were read from the old bytes. Held here
+/// across the rollback, as a searcher would.
+#[test]
+fn test_failpoints_a_generation_number_used_again_never_serves_the_former_bytes() -> ld_lucivy::Result<()> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::directory::MmapDirectory;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema_builder = Schema::builder();
+    let text = schema_builder.add_text_field("text", TEXT);
+    let settings = ld_lucivy::IndexSettings { sfx_version: 4, ..Default::default() };
+    let index = ld_lucivy::IndexBuilder::new().schema(schema_builder.build()).settings(settings).create_in_dir(dir.path())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(text => "a slow river"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+
+    writer.add_document(doc!(text => "amberglint in the attic"))?;
+    fail::cfg("save_metas", "1*return(error_write_failed)").unwrap();
+    assert!(writer.commit().is_err(), "the commit fails");
+    index.dictionary_fold().wait_idle();
+    let held = index.sfx_dictionary();
+    eprintln!("the dictionary held across the rollback: {:?}", held.as_ref().map(|d| d.meta().clone()));
+    writer.rollback()?;
+    fail::remove("save_metas");
+
+    writer.add_document(doc!(text => "cobaltfern near the kiln"))?;
+    writer.commit()?;
+    index.dictionary_fold().wait_settled();
+    let reader = index.reader()?;
+    reader.reload()?;
+    let query = ContainsQueryV3::new(text, "cobaltfern".to_string());
+    let found_here = reader.searcher().search(&query, &Count)?;
+    eprintln!("after the commit played again: the live dictionary {:?}; the new word: {found_here}",
+        index.sfx_dictionary().map(|d| d.meta().clone()));
+    drop(writer);
+    let reopened = Index::open(MmapDirectory::open(dir.path()).unwrap())?;
+    let found_reopened = reopened.reader()?.searcher().search(&query, &Count)?;
+    eprintln!("after a reopen: {found_reopened}");
+    drop(held);
+    assert_eq!((found_here, found_reopened), (1, 1), "the new word is found, on the same index and after a reopen");
+    Ok(())
+}
