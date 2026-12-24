@@ -177,8 +177,9 @@ pub(crate) fn fold_new_texts(
         fold.wait();
         meta = live_dictionary(index)?.meta().clone();
         if (sync_fold() || meta.pending_segments.len() > max_pending()) && fold.begin() {
+            let slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
             let r = fold_once(index, verbose);
-            fold.finish();
+            drop(slot);
             r?;
         }
         sync_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -210,6 +211,8 @@ pub(crate) fn run_fold(
     updater: Option<crate::actor::mailbox::ActorRef<crate::actor::envelope::Envelope>>,
 ) {
     let fold = index.dictionary_fold().clone();
+    // The slot the caller claimed, released whatever happens, a panic of the fold included.
+    let mut slot = crate::suffix_fst::dictionary_fold::FoldSlot::claimed(fold.clone());
     let verbose = crate::diag::is_verbose();
     let mut folded = false;
     loop {
@@ -235,18 +238,20 @@ pub(crate) fn run_fold(
                 reply: None,
                 local: None,
             });
-            if sent.is_err() {
-                fold.persisted();
+            if sent.is_ok() {
+                slot.persist_sent();
             }
         }
     }
-    fold.finish();
+    drop(slot);
 }
 
 /// Merge every pending pair of the live dictionary into the next generation
 /// (and compact), then swap the live dictionary. Returns false when nothing
 /// was pending.
 fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
+    // Test door: a fold that panics.
+    crate::fail_point!("fold_once::panic");
     // Test door: a turn of the fold that fails before it reads anything.
     crate::fail_point!("fold_once::start", |_| Err(crate::LucivyError::SystemError("injected fold failure".into())));
     let fold = index.dictionary_fold().clone();
