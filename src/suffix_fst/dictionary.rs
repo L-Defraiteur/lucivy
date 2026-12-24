@@ -696,6 +696,7 @@ impl SfxDictionary {
         // a segment that minted nothing in it, a generation older than the
         // field — never all of them.
         let mut found = vec![false; meta.generations.len() + meta.pending_segments.len()];
+        let mut unreadable: Vec<String> = Vec::new();
         for &field_id in &meta.field_ids {
             let mut first_sfx = None;
             let mut sfx_parts = Vec::new();
@@ -710,8 +711,13 @@ impl SfxDictionary {
             // A pending pair under its current names or the ones before
             // 4.3 (`find_pair`); a segment that minted nothing in this
             // field has none.
-            let pair_paths = meta.pending_segments.iter().enumerate()
-                .filter_map(|(rank, u)| find_pair(directory, u, field_id).map(|(a, b)| (meta.generations.len() + rank, a, b)));
+            // A pair that cannot be told present (an I/O error, not "absent") is unreadable, not absent.
+            let pair_paths: Vec<(usize, PathBuf, PathBuf)> = meta.pending_segments.iter().enumerate()
+                .filter_map(|(rank, u)| match find_pair_checked(directory, u, field_id) {
+                    Ok(found) => found.map(|(a, b)| (meta.generations.len() + rank, a, b)),
+                    Err(e) => { unreadable.push(format!("pending pair of segment {u} field {field_id} ({e})")); None }
+                })
+                .collect();
             // A generation's group index (`dictionary_pidx`): its `.pidx`
             // when the file is there; a generation written before the file
             // gets one built in RAM, once per process (`built_group_indexes`,
@@ -723,6 +729,13 @@ impl SfxDictionary {
             for ((rank, sfx_path, termtexts_path), generation) in generation_paths.chain(pair_paths).zip(index_sources) {
                 let sfx = directory.open_read(&sfx_path);
                 let termtexts = directory.open_read(&termtexts_path);
+                // Only "the file does not exist" is a part absent from this field; any other error makes the part
+                // unreadable (`missing_parts`), never skipped in silence.
+                for e in [sfx.as_ref().err(), termtexts.as_ref().err()].into_iter().flatten() {
+                    if !matches!(e, crate::directory::error::OpenReadError::FileDoesNotExist(_)) {
+                        unreadable.push(format!("{} ({e})", sfx_path.display()));
+                    }
+                }
                 let (Ok(sfx), Ok(termtexts)) = (sfx, termtexts) else {
                     if crate::diag::is_verbose() {
                         eprintln!("[dictionary] open: cannot open {} / {} (skipped)", sfx_path.display(), termtexts_path.display());
@@ -766,11 +779,12 @@ impl SfxDictionary {
             let sfx_reader = sfx_reader.with_memo(Arc::new(super::file_v3::FstMemo::new()));
             fields.insert(field_id, DictionaryField::new(sfx, sfx_reader, termtexts_bytes));
         }
-        let missing = if meta.field_ids.is_empty() { Vec::new() } else {
+        let mut missing: Vec<String> = if meta.field_ids.is_empty() { Vec::new() } else {
             meta.generations.iter().map(|&g| format!("generation {g} ({})", dictionary_file_name(g, meta.field_ids[0], "termtexts")))
                 .chain(meta.pending_segments.iter().map(|u| format!("pending pair of segment {u}")))
                 .zip(&found).filter(|(_, f)| !**f).map(|(name, _)| name).collect()
         };
+        missing.extend(unreadable);
         Self { meta: meta.clone(), fields, shared, missing }
     }
 
@@ -1031,8 +1045,37 @@ pub fn pair_file_names(segment_uuid: &str, field_id: u32) -> [(PathBuf, PathBuf)
 /// texts)` — under the current names or the ones before 4.3; `None` when
 /// the segment minted nothing in this field.
 pub fn find_pair(directory: &dyn Directory, segment_uuid: &str, field_id: u32) -> Option<(PathBuf, PathBuf)> {
-    pair_file_names(segment_uuid, field_id).into_iter()
-        .find(|(_, texts)| directory.exists(texts).unwrap_or(false))
+    find_pair_checked(directory, segment_uuid, field_id).ok().flatten()
+}
+
+/// `find_pair`, telling an absent pair (`Ok(None)`) from one the directory cannot answer for (`Err`: an I/O error,
+/// a store that does not answer): the engine never takes the second for the first (24 December 2026).
+pub fn find_pair_checked(directory: &dyn Directory, segment_uuid: &str, field_id: u32)
+    -> Result<Option<(PathBuf, PathBuf)>, crate::directory::error::OpenReadError> {
+    for (sfx, texts) in pair_file_names(segment_uuid, field_id) {
+        if directory.exists(&texts)? {
+            return Ok(Some((sfx, texts)));
+        }
+    }
+    Ok(None)
+}
+
+/// Open both files of a dictionary part: `Ok(None)` when one of them does not exist — the only absence a reader
+/// may skip — and an error for any other failure to open it (24 December 2026: an unreadable pair was taken for an
+/// absent one, folded away and deleted).
+pub fn open_part(directory: &dyn Directory, sfx: &std::path::Path, texts: &std::path::Path)
+    -> crate::Result<Option<(FileSlice, FileSlice)>> {
+    use crate::directory::error::OpenReadError;
+    let check = |r: Result<FileSlice, OpenReadError>| -> crate::Result<Option<FileSlice>> {
+        match r {
+            Ok(slice) => Ok(Some(slice)),
+            Err(OpenReadError::FileDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let sfx = check(directory.open_read(sfx))?;
+    let texts = check(directory.open_read(texts))?;
+    Ok(sfx.zip(texts))
 }
 
 /// Serialize the minted ids with their texts and meta (ids ascending): a

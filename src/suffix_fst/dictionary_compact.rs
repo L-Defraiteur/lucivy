@@ -170,9 +170,10 @@ pub fn compact_generations(
     let mut sfx_parts: Vec<OwnedBytes> = Vec::new();
     let mut termtexts_parts: Vec<OwnedBytes> = Vec::new();
     for &g in generations {
-        let sfx = directory.open_read(&PathBuf::from(dictionary_file_name(g, field_id, "sfx")));
-        let termtexts = directory.open_read(&PathBuf::from(dictionary_file_name(g, field_id, "termtexts")));
-        let (Ok(sfx), Ok(termtexts)) = (sfx, termtexts) else { continue };
+        // A generation without the field is skipped; one that cannot be read stops the compaction.
+        let Some((sfx, termtexts)) = crate::suffix_fst::dictionary::open_part(directory,
+            &PathBuf::from(dictionary_file_name(g, field_id, "sfx")),
+            &PathBuf::from(dictionary_file_name(g, field_id, "termtexts")))? else { continue };
         sfx_parts.push(sfx.read_bytes()?);
         termtexts_parts.push(termtexts.read_bytes()?);
     }
