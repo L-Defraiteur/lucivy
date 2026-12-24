@@ -319,6 +319,8 @@ impl<D: Document> IndexWriter<D> {
         // read, which the next commit would write.
         let writer_mark = crate::suffix_fst::dictionary_fold::WriterMark::new(index.dictionary_fold().clone());
         index.dictionary_fold().wait_idle();
+        // A write of meta.json a former fold asked for will not come: its updater is gone.
+        index.dictionary_fold().persisted();
         index.reload_sfx_dictionary()?;
         // Test door: what happens between the new writer's dictionary opened from the disk and the rest of its start.
         crate::fail_point!("IndexWriter::new#after_dictionary");

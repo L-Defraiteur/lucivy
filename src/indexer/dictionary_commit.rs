@@ -160,6 +160,10 @@ pub(crate) fn fold_new_texts(
             }
         }
         let next = SfxDictionary::open(index.directory(), &meta, Some(&dictionary));
+        if !next.missing_parts().is_empty() {
+            return Err(crate::LucivyError::SystemError(format!(
+                "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+        }
         next.forget_committed_pending();
         index.set_sfx_dictionary(Some(Arc::new(next)));
         meta
@@ -326,6 +330,10 @@ fn fold_once(index: &Index, verbose: bool) -> crate::Result<bool> {
         meta.pending_segments.retain(|u| !snapshot.pending_segments.contains(u));
         let live_pairs = meta.pending_segments.len();
         let next = SfxDictionary::open(directory, &meta, Some(&current));
+        if !next.missing_parts().is_empty() {
+            return Err(crate::LucivyError::SystemError(format!(
+                "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+        }
         index.set_sfx_dictionary(Some(Arc::new(next)));
         fold.mark_changed();
         live_pairs
@@ -460,6 +468,10 @@ pub(crate) fn compact_dead_texts(
     meta.reprieve_generation = Some(reprieve);
     meta.next_generation = next_generation;
     let next = SfxDictionary::open(directory, &meta, Some(&current));
+    if !next.missing_parts().is_empty() {
+        return Err(crate::LucivyError::SystemError(format!(
+            "the dictionary to swap in lacks parts its meta names: {}", next.missing_parts().join(", "))));
+    }
     for (field_id, gone) in &dropped {
         next.forget_pending_ids(*field_id, &|id| u32::try_from(id).is_ok_and(|id| gone.binary_search(&id).is_ok()));
     }
