@@ -322,8 +322,6 @@ impl<D: Document> IndexWriter<D> {
         // A write of meta.json a former fold asked for will not come: its updater is gone.
         index.dictionary_fold().persisted();
         index.reload_sfx_dictionary()?;
-        // Test door: what happens between the new writer's dictionary opened from the disk and the rest of its start.
-        crate::fail_point!("IndexWriter::new#after_dictionary");
 
         let current_opstamp = index.load_metas()?.opstamp;
 
@@ -353,6 +351,10 @@ impl<D: Document> IndexWriter<D> {
                 )
             },
         );
+
+        // Test door: what happens between the new writer's dictionary opened from the disk, its last read of
+        // meta.json, its actor and its workers made, and the writer handed out.
+        crate::fail_point!("IndexWriter::new#after_dictionary");
 
         Ok(Self {
             _directory_lock: Some(directory_lock),
