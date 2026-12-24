@@ -13,7 +13,7 @@ a JSON query builder, snapshots and deltas, and pluggable storage.
 Also available as [Python](https://pypi.org/project/lucivy/),
 [Node.js](https://www.npmjs.com/package/lucivy),
 [browser (WASM)](https://www.npmjs.com/package/lucivy-wasm) and C++ packages,
-all on this crate. Everything is MIT. Every answer is checked against the
+all on this crate. Apache 2.0 (see License). Every answer is checked against the
 files by the ground-truth harness (93 983 kernel files, ten query modes, zero
 mismatches), and the index lives where you put it: a directory, a blob store
 inside your transaction, a snapshot served in place, the browser's OPFS. 4.0:
@@ -301,4 +301,4 @@ files and the measurements are in the repository's
 
 ## License
 
-MIT.
+Apache License 2.0 from 4.8.0, see [LICENSE](LICENSE). Versions published before 4.8.0 stay under MIT. It depends on `ld-lucivy`, whose code taken from Tantivy and fst keeps its MIT license: see [NOTICE](NOTICE).

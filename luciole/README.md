@@ -127,4 +127,4 @@ cargo test -p luciole --lib
 
 ## License
 
-MIT
+Apache License 2.0 from 4.8.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Versions published before 4.8.0 stay under MIT.

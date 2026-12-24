@@ -26,4 +26,4 @@ Based on [BurntSushi/fst](https://github.com/BurntSushi/fst). See the original [
 
 ## License
 
-MIT
+The code taken from fst keeps its MIT license ([LICENSE-MIT](LICENSE-MIT)); the changes of Luciform Research are under the Apache License 2.0 ([LICENSE](LICENSE)) from the version published with lucivy 4.8.0 on. Versions published before stay under MIT. See [NOTICE](NOTICE).

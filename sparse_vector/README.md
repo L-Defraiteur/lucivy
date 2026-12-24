@@ -69,4 +69,4 @@ id windows, WAND-style pruning — is inspired by the sparse index of
 
 ## License
 
-MIT.
+Apache License 2.0 from 4.8.0, see [LICENSE](LICENSE). Versions published before 4.8.0 stay under MIT. See [NOTICE](NOTICE) for the design inspired by Qdrant.

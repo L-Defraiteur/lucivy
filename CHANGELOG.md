@@ -1,3 +1,13 @@
+Lucivy 4.8.0 — unreleased
+=========================
+
+- **License: Apache-2.0 from 4.8.0; versions published before stay under MIT; code taken from Tantivy, fst, Snowball,
+  nom and the Rust standard library keeps its license, see NOTICE.** Every crate of the repository, sparse-vector
+  included, and the npm and PyPI packages move from MIT to the Apache License 2.0. The crates forked from Tantivy or
+  fst (`ld-lucivy` and its sub-crates, `lucivy-fst`) declare `Apache-2.0 AND MIT`, as do the npm packages and the
+  Python wheel, whose binary carries the engine; the crates written from scratch (`lucivy-core`, `luciole`,
+  `lucistore`, `sparse-vector`) declare `Apache-2.0`. Every published package now carries `LICENSE` and `NOTICE`.
+
 Lucivy 4.7.2 — 23 December 2026
 ===============================
 
