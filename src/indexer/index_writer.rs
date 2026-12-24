@@ -69,6 +69,11 @@ pub struct IndexWriterOptions {
     /// Defines the number of merger threads to use.
     #[allow(dead_code)]
     num_merge_threads: usize,
+    #[builder(default = std::time::Duration::from_secs(5))]
+    /// How long the drop of the writer waits for its workers to stop (24 December 2026): a worker still indexing
+    /// would mint words in the dictionary of the next writer. Past it, the drop says so (`log::warn!`, with the
+    /// workers still alive) and returns: a host that drops a writer at its shutdown never freezes there.
+    drop_wait: std::time::Duration,
 }
 
 /// `IndexWriter` is the user entry-point to add document to an index.
@@ -936,12 +941,30 @@ impl<D: Document> Drop for IndexWriter<D> {
         let _ = self.worker_pool.broadcast(|| IndexerShutdownMsg.into_envelope());
         // And wait for them to stop (24 December 2026, review of `22a6128`): a worker still indexing the documents
         // of a writer dropped without a commit minted their words in the dictionary a new writer had just opened;
-        // that writer then met them as minted already, and nobody wrote their texts. Never inside an actor handler,
-        // where a wait is refused.
-        if !luciole::scheduler::in_actor_handler() {
-            let scheduler = crate::actor::scheduler::global_scheduler();
-            for i in 0..self.worker_pool.len() {
-                let _ = self.worker_pool.worker(i).wait_stopped(scheduler, "drop_index_writer");
+        // that writer then met them as minted already, and nobody wrote their texts. The wait is bounded
+        // (`IndexWriterOptions::drop_wait`): past it, the drop says how many workers still run and returns, and the
+        // check of `save_metas` refuses a commit whose segments cite an id without a text. Never inside an actor
+        // handler, where a wait is refused.
+        if !luciole::scheduler::in_actor_handler() && !self.worker_pool.is_empty() {
+            let workers: Vec<_> = (0..self.worker_pool.len()).map(|i| self.worker_pool.worker(i).clone()).collect();
+            let total = workers.len();
+            let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let counter = stopped.clone();
+            let spawned = std::thread::Builder::new().name("lucivy-drop-writer".into()).spawn(move || {
+                let scheduler = crate::actor::scheduler::global_scheduler();
+                for worker in workers {
+                    let _ = worker.wait_stopped(scheduler, "drop_index_writer");
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = done_tx.send(());
+            });
+            if spawned.is_ok() && done_rx.recv_timeout(self.options.drop_wait).is_err() {
+                let alive = total - stopped.load(std::sync::atomic::Ordering::SeqCst);
+                warn!("IndexWriter dropped: {alive} of {total} worker(s) still running after {:?}; the drop returns \
+                       without them", self.options.drop_wait);
+                eprintln!("[index_writer] dropped: {alive} of {total} worker(s) still running after {:?}; the drop \
+                           returns without them", self.options.drop_wait);
             }
         }
     }

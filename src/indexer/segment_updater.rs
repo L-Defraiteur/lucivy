@@ -114,10 +114,10 @@ impl SegmentUpdaterShared {
             // meta.json after a background merge or dictionary fold could
             // reorder them — and a searcher's document addresses with them.
             committed_segment_metas.sort_by_key(|segment_meta| (-(segment_meta.max_doc() as i32), segment_meta.id().uuid_string()));
-            // Debug builds: the segments this meta adds must find every id their `.gmap` cites in the dictionary it
-            // names (24 December 2026: a reload between a commit's swap and this write reopened the dictionary
-            // without the new pairs, and this meta was written without them, `next_ids` counting their ids).
-            #[cfg(debug_assertions)]
+            // The segments this meta adds must find every id their `.gmap` cites in the dictionary it names (24 December
+            // 2026: a reload between a commit's swap and this write reopened the dictionary without the new pairs; a
+            // worker of a dropped writer, past the drop's wait, minted a word in the next writer's dictionary). In
+            // every build: a word lost is refused, with an error, never written in silence.
             self.check_new_segments_have_their_texts(&committed_segment_metas)?;
             let index_meta = IndexMeta {
                 index_settings: index.settings().clone(),
@@ -133,9 +133,8 @@ impl SegmentUpdaterShared {
         Ok(())
     }
 
-    /// Debug builds, a shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the
-    /// last meta written did not have and whose `.gmap` cites an id no part of the live dictionary holds a text for.
-    #[cfg(debug_assertions)]
+    /// A shard dictionary (`sfx_version` 4): an error naming the first segment of `segments` that the last meta
+    /// written did not have and whose `.gmap` cites an id no part of the live dictionary holds a text for.
     fn check_new_segments_have_their_texts(&self, segments: &[SegmentMeta]) -> crate::Result<()> {
         let index = &self.index;
         if index.settings().sfx_version != crate::suffix_fst::dictionary::DICTIONARY_SFX_VERSION {
