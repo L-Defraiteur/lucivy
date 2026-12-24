@@ -769,7 +769,7 @@ impl SfxDictionary {
         let missing = if meta.field_ids.is_empty() { Vec::new() } else {
             meta.generations.iter().map(|&g| format!("generation {g} ({})", dictionary_file_name(g, meta.field_ids[0], "termtexts")))
                 .chain(meta.pending_segments.iter().map(|u| format!("pending pair of segment {u}")))
-                .zip(&found).filter(|(_, &f)| !f).map(|(name, _)| name).collect()
+                .zip(&found).filter(|(_, f)| !**f).map(|(name, _)| name).collect()
         };
         Self { meta: meta.clone(), fields, shared, missing }
     }
