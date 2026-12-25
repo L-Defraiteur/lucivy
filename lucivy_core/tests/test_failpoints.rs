@@ -895,3 +895,99 @@ fn a_result_is_read_in_its_own_view_when_the_reader_reloads_at_the_door() {
     }
     assert!(wrong.is_empty(), "every result is read in the view it was found in:\n{}", wrong.join("\n"));
 }
+
+/// The door between the preparation of a search and its run on the shards.
+const BETWEEN_PREPARING_AND_RUNNING: &str = "ShardedHandle::between_preparing_and_running_a_search";
+
+/// One search of `layout`'s query with the door between its preparation and its run armed: with `merge`, every segment
+/// is merged into one there, once (`compact`, on a thread of its own as a writer would, which reloads the reader);
+/// without, the door is only passed. Says whether the door was passed, and what the search found (sorted node ids) or
+/// the error it gave.
+fn search_with_the_door_between_preparing_and_running(
+    layout: views::Layout,
+    merge: bool,
+) -> (bool, Result<Vec<u64>, String>, Vec<u64>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let dir = common::scratch("prepared-and-run");
+    let (index, query, expected) = views::build(dir.path().to_str().unwrap(), layout);
+    let index = Arc::new(index);
+    let passed = Arc::new(AtomicBool::new(false));
+    {
+        let (index, passed) = (Arc::clone(&index), Arc::clone(&passed));
+        fail::cfg_callback(BETWEEN_PREPARING_AND_RUNNING, move || {
+            if passed.swap(true, Ordering::SeqCst) || !merge {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let index = Arc::clone(&index);
+            std::thread::spawn(move || {
+                let _ = tx.send(index.compact(1_000_000));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(merged) => {
+                    merged.expect("the merge at the door");
+                }
+                Err(_) => panic!("the merge at the door did not end within 60 s; {}", wait_graph()),
+            }
+        })
+        .unwrap();
+    }
+    let found = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u64>, String> {
+        let results = index.search(&query, 100, None)?;
+        index.node_ids_of(&results)
+    })) {
+        Err(panic) => Err(format!("panicked: {}", views::panic_message(panic))),
+        Ok(Err(e)) => Err(format!("error: {e}")),
+        Ok(Ok(mut ids)) => {
+            ids.sort();
+            Ok(ids)
+        }
+    };
+    // The callback holds a clone of the index: removed before the close.
+    fail::remove(BETWEEN_PREPARING_AND_RUNNING);
+    let segments_after = index.shard(0).unwrap().reader.searcher().segment_readers().len();
+    if merge {
+        eprintln!("{layout:?}: {segments_after} segment(s) after the merge at the door");
+    }
+    index.close().unwrap();
+    (passed.load(Ordering::SeqCst), found, expected)
+}
+
+/// **A search is run in the view it was prepared in, even when a merge reloads the reader between the two** (25
+/// December 2026, ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`, the section on the
+/// preparation). The preparation of a search caches its prescan per segment; the run then took the shard's view of the
+/// moment. The door `ShardedHandle::between_preparing_and_running_a_search` opens after the weight is compiled and
+/// before the shards run it; there, once, every segment is merged into one, which replaces them by a segment the
+/// preparation never saw. Before the fix, the run found nothing in it and the search answered fewer documents, or none,
+/// without an error, at every run; after, every document the index held when the search began.
+#[test]
+fn a_search_is_run_in_the_view_it_was_prepared_in_when_a_merge_reloads_the_reader_at_the_door() {
+    use views::Layout;
+    let _scenario = fail::FailScenario::setup();
+    let mut wrong = Vec::new();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        let (passed, found, expected) = search_with_the_door_between_preparing_and_running(layout, true);
+        eprintln!("{layout:?}, a merge at the door: found {found:?}, expected {expected:?}");
+        assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        match found {
+            Ok(ids) if ids == expected => {}
+            Ok(ids) => wrong.push(format!("{layout:?}: found {ids:?} without an error, expected {expected:?}")),
+            Err(e) => wrong.push(format!("{layout:?}: {e}, expected {expected:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "a search finds every document of the view it was prepared in:\n{}", wrong.join("\n"));
+}
+
+/// **The contrary: with nothing done at the door, the same searches find every document** (25 December 2026), so that
+/// the witness above is red because of the merge at the door, never by chance, and its door is on the path of a search.
+#[test]
+fn a_search_finds_every_document_when_nothing_happens_between_its_preparation_and_its_run() {
+    use views::Layout;
+    let _scenario = fail::FailScenario::setup();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        let (passed, found, expected) = search_with_the_door_between_preparing_and_running(layout, false);
+        assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        assert_eq!(found, Ok(expected), "{layout:?}: nothing at the door, every document found");
+    }
+}
