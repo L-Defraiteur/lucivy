@@ -122,6 +122,9 @@ macro_rules! forward_prescan_to_subqueries {
     };
 }
 
+/// Shared with the other queries of `crate::query` that wrap sub-queries (`DisjunctionMaxQuery`).
+pub(crate) use forward_prescan_to_subqueries;
+
 /// The words of one query under one error budget per document (see the module).
 #[derive(Debug)]
 pub struct ErrorBudgetQuery {
