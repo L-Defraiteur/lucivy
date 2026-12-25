@@ -331,6 +331,9 @@ fn wait_folded(index: &Index, pending: &[String]) -> ld_lucivy::Result<()> {
 /// A dictionary index on a journaling directory: a commit whose pair stays pending, a commit whose fold consumes it,
 /// one more commit, then a merge of every segment and a collection. Returns the journal.
 fn journal_of_a_fold_and_a_merge() -> ld_lucivy::Result<Vec<Op>> {
+    // The first commit holds the fold slot so that its pair stays pending: a synchronous fold would wait on it forever.
+    assert!(std::env::var("LUCIVY_DICT_SYNC_FOLD").map_or(true, |v| v == "0"),
+        "this witness needs the background fold: run it without LUCIVY_DICT_SYNC_FOLD (or with =0)");
     let dir = Journaling::new();
     let mut schema_builder = Schema::builder();
     let text = schema_builder.add_text_field("text", TEXT);
