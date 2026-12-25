@@ -825,15 +825,21 @@ pub(crate) fn filtered_segment_reader(
 /// Returns the view it searched with the hits: a `DocAddress` is a segment
 /// number in that view's list, and is read in it only (ticket of 24 December
 /// 2026, `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`).
+///
+/// `view` is the shard's view the weight was prepared in (the search's view,
+/// `ShardedHandle::search_views`), never the reader's view of the moment: the
+/// weight's prescan cache is kept per segment, and a merge between the
+/// preparation and the run replaced prepared segments by one it did not know
+/// (25 December 2026, same ticket, the section on the preparation).
 fn execute_weight_on_shard(
-    handle: &LucivyHandle,
     shard_id: usize,
     weight: &dyn Weight,
     top_k: usize,
     filter: Option<Arc<HashSet<u64>>>,
+    view: ld_lucivy::Searcher,
 ) -> Result<(ld_lucivy::Searcher, Vec<(f32, DocAddress)>), String> {
     let t0 = std::time::Instant::now();
-    let searcher = handle.reader.searcher();
+    let searcher = view;
     let collector = ld_lucivy::collector::TopDocs::with_limit(top_k).order_by_score();
 
     let segment_readers = searcher.segment_readers();
@@ -879,6 +885,8 @@ pub(crate) enum ShardMsg {
         weight: Arc<dyn Weight>,
         top_k: usize,
         filter: Option<Arc<HashSet<u64>>>,
+        /// The shard's view the weight was prepared in: the weight runs there.
+        view: ld_lucivy::Searcher,
         /// The hits with the view they were found in.
         reply: luciole::Reply<Result<(ld_lucivy::Searcher, Vec<(f32, DocAddress)>), String>>,
     },
@@ -1021,7 +1029,7 @@ impl luciole::Actor for ShardActor {
             return ActorStatus::Continue;
         }
         match msg {
-            ShardMsg::Search { weight, top_k, filter, reply } => {
+            ShardMsg::Search { weight, top_k, filter, view, reply } => {
                 ctx.set_activity(format!("search shard_{}", self.shard_id));
                 // A search that panics answers an error and the actor lives
                 // on: a panic here killed the shard actor, its mailbox and its
@@ -1029,7 +1037,7 @@ impl luciole::Actor for ShardActor {
                 // concurrent commits, 25 October 2026). A read must never be
                 // able to take down the writer of a shard.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute_weight_on_shard(&self.handle, self.shard_id, weight.as_ref(), top_k, filter)
+                    execute_weight_on_shard(self.shard_id, weight.as_ref(), top_k, filter, view)
                 }))
                 .unwrap_or_else(|panic| {
                     let what = panic
@@ -1458,7 +1466,8 @@ fn create_shard_actor(shard_id: usize, handle: Arc<LucivyHandle>) -> GenericActo
 
             let result = match weight {
                 // Encoded as bytes, the reply cannot carry the view: this actor is no longer spawned.
-                Some(w) => execute_weight_on_shard(handle, shard_id, w.as_ref(), msg.top_k, None).map(|(_, hits)| hits),
+                Some(w) => execute_weight_on_shard(shard_id, w.as_ref(), msg.top_k, None, handle.reader.searcher())
+                    .map(|(_, hits)| hits),
                 None => Err("search: no Weight in envelope.local".into()),
             };
 
@@ -2343,7 +2352,9 @@ impl ShardedHandle {
         global_stats: Option<Arc<crate::bm25_global::ExportableStats>>,
     ) -> Result<Vec<ShardedSearchResult>, String> {
         self.try_wait_dictionary_folds()?;
-        let results = self.search_once(query_config, top_k, highlight_sink.clone(), filter.clone(), global_stats.clone())?;
+        // One view per shard for the whole search, its repair pass included: prepared and run in the same segments.
+        let views = self.search_views()?;
+        let results = self.search_once(query_config, top_k, highlight_sink.clone(), filter.clone(), global_stats.clone(), &views)?;
         let Some(sink) = highlight_sink else { return Ok(results) };
         if !sink.overflowed() || results.is_empty() {
             return Ok(results);
@@ -2373,8 +2384,28 @@ impl ShardedHandle {
                 sink.span_count(), ids.len());
         }
         sink.clear();
-        let _ = self.search_once(query_config, top_k, Some(sink), Some(Arc::new(ids)), global_stats)?;
+        // The same views as the first pass: its highlights are filed under the segments its results cite.
+        let _ = self.search_once(query_config, top_k, Some(sink), Some(Arc::new(ids)), global_stats, &views)?;
         Ok(results)
+    }
+
+    /// The views of a search, one per shard, taken once at its start: the pipeline drained and the uncommitted
+    /// shards committed first (what the search DAG's `drain` and `flush` nodes do, which then find nothing left),
+    /// so that the views hold every document added before the search. The prescan, the statistics, the weight and
+    /// its run on every shard read these, and the results keep them (25 December 2026, ticket
+    /// `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`, the section on the preparation).
+    fn search_views(&self) -> Result<Vec<ld_lucivy::Searcher>, String> {
+        self.ensure_open()?;
+        self.pipeline.drain();
+        for i in 0..self.shard_pool.len() {
+            if self.shards[i].has_uncommitted() {
+                let _ = self.shard_pool.worker(i).request(
+                    |r| ShardMsg::Commit { fast: false, reply: r },
+                    "flush_shard",
+                );
+            }
+        }
+        Ok(self.shards.iter().map(|s| s.reader.searcher()).collect())
     }
 
     /// Record the `truncated` metric the DAG's build_weight node emits.
@@ -2394,6 +2425,7 @@ impl ShardedHandle {
         highlight_sink: Option<Arc<ld_lucivy::query::HighlightSink>>,
         filter: Option<Arc<HashSet<u64>>>,
         global_stats: Option<Arc<crate::bm25_global::ExportableStats>>,
+        views: &[ld_lucivy::Searcher],
     ) -> Result<Vec<ShardedSearchResult>, String> {
         use crate::search_dag::{DagOpts, ShardFilter};
         self.ensure_open()?;
@@ -2477,7 +2509,7 @@ impl ShardedHandle {
                 top_k,
                 highlight_sink,
                 shard_filter,
-                DagOpts { prescanned: false, global_stats },
+                DagOpts { prescanned: false, global_stats, views: views.to_vec() },
             )?;
 
             let mut result = luciole::execute_dag(&mut dag, None)
@@ -2507,8 +2539,8 @@ impl ShardedHandle {
                     ShardFilter::PerShard(per) => per.get(i).cloned().flatten(),
                     _ => None,
                 };
-                let searcher = self.shards[i].reader.searcher();
-                for seg in searcher.segment_readers() {
+                // The search's view of the shard, the one pass 2 runs the weight in.
+                for seg in views[i].segment_readers() {
                     let Some(field) = seg.sfx_fields().next() else { continue };
                     if seg.sfx_file(field)
                         .and_then(ld_lucivy::suffix_fst::section_file::detect_sfx_version_of)
@@ -2556,7 +2588,7 @@ impl ShardedHandle {
                 top_k,
                 batch_filter,
                 query.box_clone(),
-                DagOpts { prescanned: true, global_stats: global_stats.clone() },
+                DagOpts { prescanned: true, global_stats: global_stats.clone(), views: views.to_vec() },
             )?;
             let mut result = luciole::execute_dag(&mut dag, None)
                 .map_err(|e| format!("search DAG (batch {b}): {e}"))?;
@@ -2859,6 +2891,7 @@ impl ShardedHandle {
     ) -> Result<crate::bm25_global::ExportableStats, String> {
         self.drain_pipeline();
 
+        // One view per shard for the statistics and the prescan both.
         let searchers: Vec<_> = self.shards.iter().map(|s| s.reader.searcher()).collect();
 
         // Build the query and prescan for contains doc_freq
@@ -2867,8 +2900,8 @@ impl ShardedHandle {
         )?;
 
         // Prescan all segments for contains doc_freq
-        let all_segs: Vec<_> = self.shards.iter()
-            .flat_map(|s| s.reader.searcher().segment_readers().to_vec())
+        let all_segs: Vec<_> = searchers.iter()
+            .flat_map(|s| s.segment_readers().to_vec())
             .collect();
         let seg_refs: Vec<&ld_lucivy::SegmentReader> = all_segs.iter().collect();
         query.prescan_segments(&seg_refs)
