@@ -785,16 +785,24 @@ const BETWEEN_PREPARING_AND_RUNNING: &str = "ShardedHandle::between_preparing_an
 
 /// One search of `layout`'s query with the door between its preparation and its run armed: with `merge`, every segment
 /// is merged into one there, once (`compact`, on a thread of its own as a writer would, which reloads the reader);
-/// without, the door is only passed. Says whether the door was passed, and what the search found (sorted node ids) or
-/// the error it gave.
+/// without, the door is only passed. Says whether the door was passed, what the search found (sorted node ids) or
+/// the error it gave, the node ids expected, and whether the shard's segments after the search differ from those of the
+/// view the search began in (a merge at the door did happen: without it the witness proves nothing).
 fn search_with_the_door_between_preparing_and_running(
     layout: views::Layout,
     merge: bool,
-) -> (bool, Result<Vec<u64>, String>, Vec<u64>) {
+) -> (bool, Result<Vec<u64>, String>, Vec<u64>, bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let dir = common::scratch("prepared-and-run");
     let (index, query, expected) = views::build(dir.path().to_str().unwrap(), layout);
+    let segment_ids = |index: &lucivy_core::sharded_handle::ShardedHandle| -> Vec<ld_lucivy::index::SegmentId> {
+        let mut ids: Vec<_> =
+            index.shard(0).unwrap().reader.searcher().segment_readers().iter().map(|s| s.segment_id()).collect();
+        ids.sort();
+        ids
+    };
+    let segments_before = segment_ids(&index);
     let index = Arc::new(index);
     let passed = Arc::new(AtomicBool::new(false));
     {
@@ -830,12 +838,14 @@ fn search_with_the_door_between_preparing_and_running(
     };
     // The callback holds a clone of the index: removed before the close.
     fail::remove(BETWEEN_PREPARING_AND_RUNNING);
-    let segments_after = index.shard(0).unwrap().reader.searcher().segment_readers().len();
+    let segments_after = segment_ids(&*index);
     if merge {
-        eprintln!("{layout:?}: {segments_after} segment(s) after the merge at the door");
+        eprintln!(
+            "{layout:?}: segments {segments_before:?} before the search, {segments_after:?} after the merge at the door"
+        );
     }
     index.close().unwrap();
-    (passed.load(Ordering::SeqCst), found, expected)
+    (passed.load(Ordering::SeqCst), found, expected, segments_after != segments_before)
 }
 
 /// **A search is run in the view it was prepared in, even when a merge reloads the reader between the two** (25
@@ -851,9 +861,10 @@ fn a_search_is_run_in_the_view_it_was_prepared_in_when_a_merge_reloads_the_reade
     let _scenario = fail::FailScenario::setup();
     let mut wrong = Vec::new();
     for layout in [Layout::Spread, Layout::Shifted] {
-        let (passed, found, expected) = search_with_the_door_between_preparing_and_running(layout, true);
+        let (passed, found, expected, merged) = search_with_the_door_between_preparing_and_running(layout, true);
         eprintln!("{layout:?}, a merge at the door: found {found:?}, expected {expected:?}");
         assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        assert!(merged, "{layout:?}: the merge at the door replaced the segments of the view the search began in");
         match found {
             Ok(ids) if ids == expected => {}
             Ok(ids) => wrong.push(format!("{layout:?}: found {ids:?} without an error, expected {expected:?}")),
@@ -870,8 +881,9 @@ fn a_search_finds_every_document_when_nothing_happens_between_its_preparation_an
     use views::Layout;
     let _scenario = fail::FailScenario::setup();
     for layout in [Layout::Spread, Layout::Shifted] {
-        let (passed, found, expected) = search_with_the_door_between_preparing_and_running(layout, false);
+        let (passed, found, expected, merged) = search_with_the_door_between_preparing_and_running(layout, false);
         assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        assert!(!merged, "{layout:?}: nothing at the door, the segments are those of the view the search began in");
         assert_eq!(found, Ok(expected), "{layout:?}: nothing at the door, every document found");
     }
 }
