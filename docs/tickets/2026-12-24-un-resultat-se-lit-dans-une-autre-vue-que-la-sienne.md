@@ -243,6 +243,29 @@ la recherche. Il compte les mots manquants, les erreurs et les paniques. Il est 
 `lucivy_core/tests/test_searches_and_commits_together.rs`, qui n'utilise rien de propre à la 4.6.8 : le même fichier
 se pose sur les lignes antérieures pour mesurer combien de fois le défaut sort.
 
+**Ce qui est corrigé (25 décembre 2026)**, en deux commits qui tiennent chacun seul :
+
+1. **La défense, provisoire** (`src/query/phrase_query/sfx_scoring.rs`, `SfxWeight::scorer`). Un poids préparé (son
+   cache n'est pas vide) qui rencontre un segment v3 absent de son cache rend une erreur qui commence par « a segment
+   not prepared by this search » et nomme le segment. Il ne rend plus `EmptyScorer` en silence. Un prescan v3 inscrit
+   tout segment qui a un fichier de suffixes pour le champ, même sans résultat. Un segment v2 sans résultat n'est pas
+   inscrit par son prescan (`PrescanShardNode`), et un poids bâti sans aucun prescan a un cache vide : ces deux cas
+   gardent l'ancien comportement. Avec ce seul commit, le témoin de la porte passe de « moins de documents, sans
+   erreur » à « une erreur nommée ». `SuffixContainsWeight` (le chemin v2) n'est pas touché.
+2. **La réparation** : une seule vue par shard, prise une fois au début de la recherche
+   (`ShardedHandle::search_views`). Le tuyau est vidé et les shards non commités sont commités d'abord, comme le
+   faisaient les nœuds `drain` et `flush` du graphe, qui ne trouvent plus rien à faire ensuite. Ces vues sont portées
+   par `DagOpts::views`. Les nœuds de prescan, `BuildWeightNode` (statistiques, prescan v3, `EnableScoring`), la
+   recherche par lots et l'exécution sur chaque shard les lisent (`ShardMsg::Search` porte la vue du shard, et
+   `execute_weight_on_shard` l'utilise). La passe de réparation des surlignages réutilise les vues de la première
+   passe, et les résultats les gardent, comme avant. Dans `export_stats`, les statistiques et le prescan lisent une
+   même vue.
+
+Aucune API publique ne change : `DagOpts`, `ShardMsg`, `BuildWeightNode`, `SearchShardNode` et
+`execute_weight_on_shard` sont internes au crate. Ce qui se voit : une recherche qui perdait des documents en silence
+les trouve maintenant. La défense ne doit plus se déclencher avec la réparation, mais si elle se déclenche, une
+recherche rend une erreur là où elle rendait moins de résultats.
+
 ## Ce qui reste à décider
 
 - Une adresse sans vue (résultat construit par un appelant, ou décodé d'octets) se résout encore dans la vue du
