@@ -470,9 +470,20 @@ impl Node for BuildWeightNode {
         if self.query.prescan_truncated() {
             ctx.metric("truncated", 1.0);
         }
+        door_between_preparing_and_running_a_search();
         ctx.set_output("weight", PortValue::new(weight));
         Ok(())
     }
+}
+
+/// Test door between the preparation of a search (prescan, statistics, the weight and its per-segment cache) and its
+/// run on the shards: a witness merges the segments there, so that the run sees a view the preparation did not
+/// (ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`, the section on the preparation). Nothing
+/// outside a build with the test doors.
+#[inline]
+fn door_between_preparing_and_running_a_search() {
+    #[cfg(feature = "failpoints")]
+    fail::fail_point!("ShardedHandle::between_preparing_and_running_a_search");
 }
 
 // extract_contains_terms removed — prescan params are now derived from the
