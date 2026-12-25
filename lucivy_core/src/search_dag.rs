@@ -318,7 +318,9 @@ impl Node for MergePrescanNode {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct BuildWeightNode {
-    shards: Vec<Arc<LucivyHandle>>,
+    /// The view of each shard this search was given (`DagOpts::views`): its statistics, its prescan and the weight's
+    /// cache are read in them, and the shards run the weight in the same ones.
+    views: Vec<ld_lucivy::Searcher>,
     /// Pre-built query (constructed once before the DAG, not inside it).
     query: Box<dyn ld_lucivy::query::Query>,
     /// The query already prescanned every v3 segment (a batched search did
@@ -337,11 +339,11 @@ pub(crate) struct BuildWeightNode {
 
 impl BuildWeightNode {
     pub fn new(
-        shards: Vec<Arc<LucivyHandle>>,
+        views: Vec<ld_lucivy::Searcher>,
         query: Box<dyn ld_lucivy::query::Query>,
         active: Vec<(usize, Option<Arc<HashSet<u64>>>)>,
     ) -> Self {
-        Self { shards, query, prescanned: false, active, global_stats: None }
+        Self { views, query, prescanned: false, active, global_stats: None }
     }
 
     pub fn with_global_stats(mut self, stats: Option<Arc<ExportableStats>>) -> Self {
@@ -367,7 +369,9 @@ impl Node for BuildWeightNode {
         vec![PortDef::required("weight", PortType::of::<Arc<dyn Weight>>())]
     }
     fn execute(&mut self, ctx: &mut NodeContext) -> Result<(), String> {
-        let searchers: Vec<_> = self.shards.iter().map(|s| s.reader.searcher()).collect();
+        // The search's views, never the shards' views of the moment: a merge between the preparation and the run
+        // replaced prepared segments by one the weight's cache did not know, and its documents were lost.
+        let searchers: Vec<ld_lucivy::Searcher> = self.views.clone();
         // Documents a filtered search scores against (see `with_subset_docs`);
         // None when no shard carries a filter.
         let mut subset_docs: Option<u64> = None;
@@ -385,8 +389,7 @@ impl Node for BuildWeightNode {
         let mut allowed_docs = 0u64;
         let mut allowed_tokens: HashMap<ld_lucivy::schema::Field, u64> = HashMap::new();
         for (shard_id, allowed) in &self.active {
-            let Some(shard) = self.shards.get(*shard_id) else { continue };
-            let searcher = shard.reader.searcher();
+            let Some(searcher) = self.views.get(*shard_id) else { continue };
             for seg in searcher.segment_readers() {
                 let is_v3 = seg.sfx_fields().next().is_some_and(|field| {
                     seg.sfx_file(field)
@@ -457,7 +460,7 @@ impl Node for BuildWeightNode {
                     Arc::new(local)
                 }
             };
-        let searcher_0 = self.shards[0].reader.searcher();
+        let searcher_0 = self.views.first().ok_or("build_weight: no view")?.clone();
         let enable_scoring = ld_lucivy::query::EnableScoring::enabled_from_statistics_provider(
             stats, &searcher_0,
         );
@@ -498,11 +501,13 @@ pub(crate) struct SearchShardNode {
     shard_id: usize,
     top_k: usize,
     filter: Option<Arc<HashSet<u64>>>,
+    /// The shard's view of this search, the one its weight was prepared in: the actor runs the weight there.
+    view: ld_lucivy::Searcher,
 }
 
 impl SearchShardNode {
-    pub fn new(shard_pool: luciole::Pool<ShardMsg>, shard_id: usize, top_k: usize) -> Self {
-        Self { shard_pool, shard_id, top_k, filter: None }
+    pub fn new(shard_pool: luciole::Pool<ShardMsg>, shard_id: usize, top_k: usize, view: ld_lucivy::Searcher) -> Self {
+        Self { shard_pool, shard_id, top_k, filter: None, view }
     }
 
     pub fn with_filter(mut self, filter: Arc<HashSet<u64>>) -> Self {
@@ -530,8 +535,9 @@ impl Node for SearchShardNode {
             .clone();
 
         let filter = self.filter.clone();
+        let view = self.view.clone();
         let result = self.shard_pool.worker(self.shard_id).request(
-            |r| ShardMsg::Search { weight, top_k: self.top_k, filter, reply: r },
+            |r| ShardMsg::Search { weight, top_k: self.top_k, filter, view, reply: r },
             "search_shard",
         ).map_err(|e| format!("shard_{} request: {e}", self.shard_id))?;
 
@@ -650,6 +656,10 @@ pub(crate) struct DagOpts {
     /// so every node scores on the same corpus without anything being
     /// copied or mounted.
     pub global_stats: Option<Arc<ExportableStats>>,
+    /// One view per shard, taken once at the start of the search (`ShardedHandle::search_views`): the prescan, the
+    /// statistics, the weight's cache and the run on every shard read these, so that a search is prepared and run in
+    /// the same segments. Required: a DAG without one view per shard is refused.
+    pub views: Vec<ld_lucivy::Searcher>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -685,6 +695,12 @@ pub(crate) fn build_search_dag_with_query(
     let prescanned = opts.prescanned;
     let mut dag = Dag::new();
     let num_shards = shards.len();
+    if opts.views.len() != num_shards {
+        return Err(format!(
+            "a search DAG needs one view per shard: {} views for {num_shards} shards",
+            opts.views.len()
+        ));
+    }
     // Shards that will run a search node, each with its filter. With a
     // per-shard filter, shards holding none of the allowed ids stay idle:
     // no bitset scan, no scoring, nothing to merge from them.
@@ -730,14 +746,14 @@ pub(crate) fn build_search_dag_with_query(
     // the batch's shards get prescan nodes, the others were or will be
     // covered by their own batch. The unbatched search keeps every shard.
     let mut prescan_units: Vec<Vec<ld_lucivy::index::SegmentReader>> = Vec::new();
-    let prescan_shards: Vec<&Arc<LucivyHandle>> = if prescanned {
-        active.iter().map(|(i, _)| &shards[*i]).collect()
+    let prescan_shards: Vec<usize> = if prescanned {
+        active.iter().map(|(i, _)| *i).collect()
     } else {
-        shards.iter().collect()
+        (0..num_shards).collect()
     };
-    for shard in prescan_shards {
-        let searcher = shard.reader.searcher();
-        for seg in searcher.segment_readers() {
+    for i in prescan_shards {
+        // The search's view of the shard, the one the weight is built and run in.
+        for seg in opts.views[i].segment_readers() {
             prescan_units.push(vec![seg.clone()]);
         }
     }
@@ -757,7 +773,7 @@ pub(crate) fn build_search_dag_with_query(
         dag.connect("needs_prescan", "then", &node_name, "trigger")?;
     }
 
-    dag.add_node("build_weight", BuildWeightNode::new(shards.to_vec(), query, active.clone())
+    dag.add_node("build_weight", BuildWeightNode::new(opts.views.clone(), query, active.clone())
         .prescanned(prescanned)
         .with_global_stats(opts.global_stats.clone()));
     dag.connect("needs_prescan", "else", "build_weight", "trigger")?;
@@ -781,7 +797,7 @@ pub(crate) fn build_search_dag_with_query(
     // N=1: search_0 ─────────────────────→ output  (no merge)
 
     for (shard_id, f) in &active {
-        let mut node = SearchShardNode::new(shard_pool.clone(), *shard_id, top_k);
+        let mut node = SearchShardNode::new(shard_pool.clone(), *shard_id, top_k, opts.views[*shard_id].clone());
         if let Some(f) = f {
             node = node.with_filter(Arc::clone(f));
         }
