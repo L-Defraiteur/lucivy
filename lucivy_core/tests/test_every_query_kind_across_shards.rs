@@ -225,9 +225,15 @@ fn fillers(kind: &str) -> Option<Vec<serde_json::Value>> {
             json!({ "type": kind, "queries": [contains("title", FIRST_EVEN), contains("body", "brindlewik")],
                     "tie_breaker": 0.3 }),
         ]),
-        "more_like_this" => one(json!({ "type": kind, "field": "body",
-            "value": "brindlewick saltmeadow brindlewick saltmeadow",
-            "min_doc_frequency": 1, "min_term_frequency": 1 })),
+        // `MoreLikeThis` keeps a term of the reference text seen at least `min_term_frequency` times in it (2 by
+        // default) and in at least `min_doc_frequency` documents (5 by default), counted over every shard by the
+        // statistics of the search. `brindlewick` (24 documents) and `saltmeadow` (16) are each twice in the
+        // reference: both pass the defaults, and the thresholds at 1 as well; the documents of either are found.
+        "more_like_this" => Some(vec![
+            json!({ "type": kind, "field": "body", "value": "brindlewick saltmeadow brindlewick saltmeadow" }),
+            json!({ "type": kind, "field": "body", "value": "brindlewick saltmeadow brindlewick saltmeadow",
+                    "min_doc_frequency": 1, "min_term_frequency": 1 }),
+        ]),
         _ => None,
     }
 }
