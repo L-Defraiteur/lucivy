@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::docset::COLLECT_BLOCK_BUFFER_LEN;
 use crate::query::{EnableScoring, Explanation, Query, Scorer, Weight};
+use super::error_budget_query::forward_prescan_to_subqueries;
 use crate::{DocId, DocSet, Score, SegmentReader, LucivyError, Term};
 
 /// `ConstScoreQuery` is a wrapper over a query to provide a constant score.
@@ -18,6 +19,16 @@ impl ConstScoreQuery {
     /// Builds a const score query.
     pub fn new(query: Box<dyn Query>, score: Score) -> ConstScoreQuery {
         ConstScoreQuery { query, score }
+    }
+}
+
+impl ConstScoreQuery {
+    fn subqueries(&self) -> impl Iterator<Item = &Box<dyn Query>> {
+        std::iter::once(&self.query)
+    }
+
+    fn subqueries_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Query>> {
+        std::iter::once(&mut self.query)
     }
 }
 
@@ -50,6 +61,11 @@ impl Query for ConstScoreQuery {
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
         self.query.query_terms(visitor);
     }
+
+    // The prescan goes down to the wrapped query, as in `BooleanQuery`: a caller that prepares this query over the
+    // segments of several indexes (as the search DAG does over its shards) left the wrapped v3 query to prescan
+    // itself in `weight()`, on the first index alone, and the others answered an error.
+    forward_prescan_to_subqueries!(subqueries, subqueries_mut);
 }
 
 struct ConstWeight {

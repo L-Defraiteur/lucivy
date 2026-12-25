@@ -3,6 +3,7 @@ use std::fmt;
 use crate::docset::COLLECT_BLOCK_BUFFER_LEN;
 use crate::fastfield::AliveBitSet;
 use crate::query::{EnableScoring, Explanation, Query, Scorer, Weight};
+use super::error_budget_query::forward_prescan_to_subqueries;
 use crate::{DocId, DocSet, Score, SegmentReader, Term};
 
 /// `BoostQuery` is a wrapper over a query used to boost its score.
@@ -19,6 +20,16 @@ impl BoostQuery {
     /// Builds a boost query.
     pub fn new(query: Box<dyn Query>, boost: Score) -> BoostQuery {
         BoostQuery { query, boost }
+    }
+}
+
+impl BoostQuery {
+    fn subqueries(&self) -> impl Iterator<Item = &Box<dyn Query>> {
+        std::iter::once(&self.query)
+    }
+
+    fn subqueries_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Query>> {
+        std::iter::once(&mut self.query)
     }
 }
 
@@ -52,6 +63,11 @@ impl Query for BoostQuery {
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
         self.query.query_terms(visitor)
     }
+
+    // The prescan goes down to the wrapped query, as in `BooleanQuery`: a caller that prepares this query over the
+    // segments of several indexes (as the search DAG does over its shards) left the wrapped v3 query to prescan
+    // itself in `weight()`, on the first index alone, and the others answered an error.
+    forward_prescan_to_subqueries!(subqueries, subqueries_mut);
 }
 
 /// Weight associated to the BoostQuery.
