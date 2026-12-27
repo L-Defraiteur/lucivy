@@ -1,4 +1,5 @@
 use crate::query::{BooleanWeight, DisjunctionMaxCombiner, EnableScoring, Occur, Query, Weight};
+use super::error_budget_query::forward_prescan_to_subqueries;
 use crate::{Score, Term};
 
 /// The disjunction max query returns documents matching one or more wrapped queries,
@@ -109,6 +110,11 @@ impl Query for DisjunctionMaxQuery {
             disjunct.query_terms(visitor);
         }
     }
+
+    // The prescan goes down to every disjunct, as in `BooleanQuery`: over several shards the search DAG prescans the
+    // segments of every shard through the top query, and a disjunct left to prescan itself in `weight()` saw the
+    // first shard alone (its documents elsewhere were lost, then, with the defense of 4.6.9, the search failed).
+    forward_prescan_to_subqueries!(subqueries, subqueries_mut);
 }
 
 impl DisjunctionMaxQuery {
@@ -126,5 +132,13 @@ impl DisjunctionMaxQuery {
     /// Creates a new `DisjunctionMaxQuery` with no tie breaker.
     pub fn new(disjuncts: Vec<Box<dyn Query>>) -> DisjunctionMaxQuery {
         DisjunctionMaxQuery::with_tie_breaker(disjuncts, 0.0)
+    }
+
+    fn subqueries(&self) -> impl Iterator<Item = &Box<dyn Query>> {
+        self.disjuncts.iter()
+    }
+
+    fn subqueries_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Query>> {
+        self.disjuncts.iter_mut()
     }
 }

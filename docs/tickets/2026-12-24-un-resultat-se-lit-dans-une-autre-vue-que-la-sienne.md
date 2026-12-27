@@ -73,11 +73,11 @@ Relevé dans le code, ligne principale (les numéros bougent d'une ligne à l'au
 
 **Voisins, même famille, mais pas une résolution** (relevés, non corrigés par ce lot) :
 
-- `BuildWeightNode` prend trois fois `searcher()` (statistiques, segments v3 à préparer, shard 0), et l'acteur en
-  reprend un pour exécuter : la préparation et l'exécution d'une même recherche peuvent voir deux vues. Le cache de
-  préparation est rangé par `segment_id` : un segment arrivé entre les deux n'y est pas. Aucune adresse fausse, mais des
-  statistiques et un cache d'une autre vue.
-- `ShardedHandle::export_stats` prend aussi deux vues (statistiques, préparation).
+- La préparation et l'exécution d'une même recherche prennent des vues différentes. **Ce n'est pas un voisin sans
+  conséquence, c'est une perte de résultats** : voir la section « La préparation et l'exécution dans deux vues » plus
+  bas (corrigé le 25 décembre 2026). Ce ticket disait à tort « aucune adresse fausse, mais des statistiques et un
+  cache d'une autre vue ».
+- `ShardedHandle::export_stats` prend aussi deux vues (statistiques, préparation) : même section.
 - La passe de réparation des surlignages relance une recherche : si une fusion passe entre les deux, les surlignages
   sont rangés sous les `segment_id` de la nouvelle vue, et ceux des résultats de la première manquent (rien de faux,
   des surlignages absents).
@@ -191,8 +191,83 @@ Sur les trois lignes :
 `cargo check --workspace --all-targets` tombe sur douze benches, déjà à la base : voir le ticket
 `2026-12-24-douze-benches-ne-compilent-plus`.
 
+## La préparation et l'exécution dans deux vues : une perte de résultats
+
+*Ajouté le 25 décembre 2026, après une relecture du code. Le défaut a d'abord été lu, puis joué par le témoin plus bas.*
+
+Une recherche se prépare, puis elle s'exécute. La préparation fait le prescan, les statistiques et le poids (`Weight`).
+Le poids garde un cache du prescan, **rangé par segment** (`segment_id`). Les deux étapes ne lisent pas la même vue :
+
+1. `build_search_dag_with_query` (`lucivy_core/src/search_dag.rs`, vers la ligne 728) prend `shard.reader.searcher()`
+   pour bâtir un nœud de prescan par segment (segments v2). Il le prend **avant** les nœuds `drain` et `flush` du
+   graphe, et `flush` commite.
+2. `BuildWeightNode::execute` (même fichier, vers les lignes 370, 389 et 460) reprend trois vues : une pour les
+   statistiques (`AggregatedBm25StatsOwned`), une par shard pour les segments v3 à préparer
+   (`Query::prescan_segments`), et une du shard 0 pour `EnableScoring`.
+3. `execute_weight_on_shard` (`lucivy_core/src/sharded_handle.rs`, vers la ligne 766), dans l'acteur du shard, reprend
+   `handle.reader.searcher()` pour exécuter le poids sur ses segments.
+4. Pour chaque segment, `SfxWeight::scorer` (`src/query/phrase_query/sfx_scoring.rs`, lignes 158 à 175) cherche le
+   segment dans son cache. S'il n'y est pas, il rend `EmptyScorer` avec le commentaire « prescan should have populated
+   this. Return empty. ». `SuffixContainsWeight::scorer` (`src/query/phrase_query/suffix_contains_query.rs`, vers les
+   lignes 604 à 609) fait de même pour un segment v3.
+
+Une fusion qui recharge le lecteur entre 2 et 3 remplace des segments préparés par un segment neuf, que le cache ne
+connaît pas. **Tous les documents de ce segment manquent, et rien ne le dit.** Si tout a fusionné en un seul segment,
+la recherche rend zéro résultat. Un commit entre les deux ajoute un segment non préparé : ses documents manquent aussi,
+mais ils sont arrivés pendant la recherche, ce qui est moins grave. Une fusion, au contraire, retire des documents que
+l'index tenait déjà avant la recherche.
+
+Ce chemin a aussi deux variantes :
+
+- **La recherche par lots** (`search_once`, quand l'index ne tient pas en mémoire) prépare chaque lot avec un
+  `searcher()` repris (vers la ligne 2431), puis exécute chaque lot dans un graphe qui reprend ses vues.
+- **`export_stats`** (vers les lignes 2783 et 2792) prend une vue pour les statistiques et une autre pour le prescan.
+
+La passe de réparation des surlignages relance aussi une recherche avec ses propres vues. Si une fusion passe entre
+les deux passes, les surlignages sont rangés sous des segments que les résultats de la première passe ne citent pas.
+
+**Le témoin.** Une porte de faute, `ShardedHandle::between_preparing_and_running_a_search`, s'ouvre à la fin de
+`BuildWeightNode`, après la compilation du poids et avant l'exécution sur les shards. Le témoin
+`a_search_is_run_in_the_view_it_was_prepared_in_when_a_merge_reloads_the_reader_at_the_door`
+(`lucivy_core/tests/test_failpoints.rs`) y fait, une fois, une fusion de tous les segments en un seul (`compact`, sur un
+fil à lui, comme un écrivain). L'ordre est forcé, sans sommeil ni chance. Il prend les deux index du témoin d'avant
+(deux segments, ou un segment renuméroté par la purge d'un effacement). Aujourd'hui, on attend moins de résultats, ou
+zéro, sans erreur. Après la correction, on attend tous les documents. Le contraire,
+`a_search_finds_every_document_when_nothing_happens_between_its_preparation_and_its_run`, passe la même porte sans
+rien y faire, et la recherche doit trouver tous les documents : le premier témoin ne peut donc pas être rouge par
+hasard.
+
+**Le témoin de charge.** `searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze` jetait ce que
+rendaient ses recherches. Il exige maintenant que chaque recherche trouve son mot, qui a été commité avant le début de
+la recherche. Il compte les mots manquants, les erreurs et les paniques. Il est déplacé dans un fichier à lui,
+`lucivy_core/tests/test_searches_and_commits_together.rs`, qui n'utilise rien de propre à la 4.6.8 : le même fichier
+se pose sur les lignes antérieures pour mesurer combien de fois le défaut sort.
+
+**Ce qui est corrigé (25 décembre 2026)**, en deux commits qui tiennent chacun seul :
+
+1. **La défense, provisoire** (`src/query/phrase_query/sfx_scoring.rs`, `SfxWeight::scorer`). Un poids préparé (son
+   cache n'est pas vide) qui rencontre un segment v3 absent de son cache rend une erreur qui commence par « a segment
+   not prepared by this search » et nomme le segment. Il ne rend plus `EmptyScorer` en silence. Un prescan v3 inscrit
+   tout segment qui a un fichier de suffixes pour le champ, même sans résultat. Un segment v2 sans résultat n'est pas
+   inscrit par son prescan (`PrescanShardNode`), et un poids bâti sans aucun prescan a un cache vide : ces deux cas
+   gardent l'ancien comportement. Avec ce seul commit, le témoin de la porte passe de « moins de documents, sans
+   erreur » à « une erreur nommée ». `SuffixContainsWeight` (le chemin v2) n'est pas touché.
+2. **La réparation** : une seule vue par shard, prise une fois au début de la recherche
+   (`ShardedHandle::search_views`). Le tuyau est vidé et les shards non commités sont commités d'abord, comme le
+   faisaient les nœuds `drain` et `flush` du graphe, qui ne trouvent plus rien à faire ensuite. Ces vues sont portées
+   par `DagOpts::views`. Les nœuds de prescan, `BuildWeightNode` (statistiques, prescan v3, `EnableScoring`), la
+   recherche par lots et l'exécution sur chaque shard les lisent (`ShardMsg::Search` porte la vue du shard, et
+   `execute_weight_on_shard` l'utilise). La passe de réparation des surlignages réutilise les vues de la première
+   passe, et les résultats les gardent, comme avant. Dans `export_stats`, les statistiques et le prescan lisent une
+   même vue.
+
+Aucune API publique ne change : `DagOpts`, `ShardMsg`, `BuildWeightNode`, `SearchShardNode` et
+`execute_weight_on_shard` sont internes au crate. Ce qui se voit : une recherche qui perdait des documents en silence
+les trouve maintenant. La défense ne doit plus se déclencher avec la réparation, mais si elle se déclenche, une
+recherche rend une erreur là où elle rendait moins de résultats.
+
 ## Ce qui reste à décider
 
 - Une adresse sans vue (résultat construit par un appelant, ou décodé d'octets) se résout encore dans la vue du
   moment : faut-il l'interdire (erreur) plutôt que garder l'ancien comportement ?
-- La préparation et l'exécution d'une recherche dans une seule vue (voisins ci-dessus).
+- La préparation et l'exécution d'une recherche dans une seule vue : voir la section ci-dessus.
