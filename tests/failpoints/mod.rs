@@ -1899,11 +1899,15 @@ fn live_docs_with(index: &Index, field: ld_lucivy::schema::Field, word: &str) ->
 }
 
 /// An update (a delete, then an add) whose commit is refused at `save_metas`, rolled back, then replayed and
-/// committed. The refused commit had already written the delete file of the committed segment
-/// (`<segment>.<opstamp>.del`, in `purge_deletes`), and no `meta.json` names it; the rollback brings the opstamps back
-/// to the last commit, so the replayed delete lands on the same opstamp and the same file name. The replayed commit
-/// used to fail on `FileAlreadyExists`, and every later commit with a delete in that segment with it.
-fn an_update_replayed_after_a_refused_commit_commits(index: Index) -> ld_lucivy::Result<()> {
+/// committed by a writer of the index reopened. The refused commit had already written the delete file of the committed
+/// segment (`<segment>.<opstamp>.del`, in `purge_deletes`), and no `meta.json` names it.
+///
+/// A writer starts its opstamps at the `opstamp` of `meta.json`, while the writer that made that commit goes on one
+/// above it: a refused commit is in the way of a replay only when the writer that made it started from the disk. So
+/// the update is made by a fresh writer, as after an open, and replayed by another fresh writer, of the index reopened:
+/// the same operations take the same opstamps, the replayed delete the same file name. The replayed commit used to
+/// fail on `FileAlreadyExists`, and every later commit with a delete in that segment with it.
+fn an_update_replayed_after_a_refused_commit_commits(index: Index, reopen: impl Fn() -> ld_lucivy::Result<Index>) -> ld_lucivy::Result<()> {
     let schema = index.schema();
     let key = schema.get_field("key").unwrap();
     let text = schema.get_field("text").unwrap();
@@ -1912,6 +1916,9 @@ fn an_update_replayed_after_a_refused_commit_commits(index: Index) -> ld_lucivy:
     writer.commit()?;
     // No fold writes its meta.json while the door is armed: the door is the commit's.
     index.dictionary_fold().wait_settled();
+    // A fresh writer, as after an open: its opstamps start at the opstamp of meta.json.
+    drop(writer);
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
 
     let update = |writer: &IndexWriter| -> ld_lucivy::Result<()> {
         writer.delete_term(Term::from_field_text(key, "parcel-7"));
@@ -1926,6 +1933,11 @@ fn an_update_replayed_after_a_refused_commit_commits(index: Index) -> ld_lucivy:
     writer.rollback()?;
     assert_eq!(live_docs_with(&index, text, "hazelwick")?, 1, "rolled back: the first text is still the one found");
 
+    // The writer let go, the index reopened: the replay is made by a writer of the reopened index.
+    drop(writer);
+    drop(index);
+    let index = reopen()?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
     update(&writer)?;
     let replayed = writer.commit();
     assert!(replayed.is_ok(), "the replayed update commits: {:?}", replayed.err());
@@ -1945,11 +1957,15 @@ fn keyed_schema() -> Schema {
 fn test_failpoints_an_update_replayed_after_a_refused_commit_commits_in_files() -> ld_lucivy::Result<()> {
     let _scenario = fail::FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
-    an_update_replayed_after_a_refused_commit_commits(Index::create_in_dir(dir.path(), keyed_schema())?)
+    let index = Index::create_in_dir(dir.path(), keyed_schema())?;
+    an_update_replayed_after_a_refused_commit_commits(index, || Index::open_in_dir(dir.path()))
 }
 
 #[test]
 fn test_failpoints_an_update_replayed_after_a_refused_commit_commits_in_ram() -> ld_lucivy::Result<()> {
     let _scenario = fail::FailScenario::setup();
-    an_update_replayed_after_a_refused_commit_commits(Index::create_in_ram(keyed_schema()))
+    // A RAM index is not reopened from a path: the same `Index`, with a writer of its own, stands for it.
+    let index = Index::create_in_ram(keyed_schema());
+    let same = index.clone();
+    an_update_replayed_after_a_refused_commit_commits(index, move || Ok(same.clone()))
 }
