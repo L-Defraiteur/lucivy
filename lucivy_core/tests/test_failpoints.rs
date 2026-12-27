@@ -793,22 +793,43 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents()
     index.close().unwrap();
 }
 
-/// **An update replayed after a refused tagged commit commits** (27 December 2026). A document is updated (deleted,
-/// then added again under the same node id), and the tagged commit of the update is refused at `save_metas`: the
-/// shard's commit had already written the delete file of the committed segment, which no meta names. The caller
-/// brings the index back as it does after a failed tagged commit (`discard_uncommitted`, then `revert_to`), and
-/// replays the same update: its delete lands on the same opstamp, so on the same file name. The replayed commit used to
-/// fail on `FileAlreadyExists`, and the index took no delete in that segment any more.
-fn an_update_replayed_after_a_refused_tagged_commit_commits(index: ShardedHandle) {
-    index.add_document_json(7, &serde_json::json!({ "content": "hazelwick beside the tin kettle" })).unwrap();
-    index.commit_tagged(1).unwrap();
-    // No fold writes its meta.json while the door is armed: the door is the commit's.
-    index.wait_dictionary_folds();
+/// **An update replayed after a refused tagged commit commits** (27 December 2026). A process makes a tagged index of
+/// one shard, commits generation 1 with a document, and dies (no `close`). The caller opens it, updates the document
+/// (deleted, then added again under the same node id), and the tagged commit of the update is refused at `save_metas`
+/// after its preparation: the shard's commit had already written the delete file of the committed segment, which no
+/// meta names. The caller brings the index back as it does after a failed tagged commit (`discard_uncommitted`, then
+/// `revert_to`), lets the handle go, reopens the index, and replays the same update.
+///
+/// A shard's writer starts its opstamps at the `opstamp` of its `meta.json`, while the writer that made a commit goes
+/// on one above it, and a `close` commits once more. The refused commit is in the way of the replay when the writer
+/// that made it started from a `meta.json` that is the one of generation 1, as after a death: the update and its
+/// replay then take the same opstamps, the replayed delete the same file name. The replayed commit used to fail on
+/// `FileAlreadyExists("<segment>.<opstamp>.del")`, and the index took no delete in that segment any more.
+fn an_update_replayed_after_a_refused_tagged_commit_commits(test: &str, path: &Path, open: impl Fn(&Path, bool) -> ShardedHandle) {
+    let _scenario = fail::FailScenario::setup();
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_ok() {
+        let index = open(path, true);
+        index.add_document_json(7, &serde_json::json!({ "content": "hazelwick beside the tin kettle" })).unwrap();
+        index.commit_tagged(1).unwrap();
+        index.wait_dictionary_folds();
+        // A death: no destructor, no `close`.
+        std::process::abort();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads", "1"])
+        .env("LUCIVY_TEST_REPLAY_CHILD", "1")
+        .status().unwrap();
+    assert!(!child.success(), "the child dies after its commit of generation 1");
+
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "opened after the death: generation 1");
     let update = |index: &ShardedHandle| {
         index.delete_by_node_id(7).unwrap();
         index.add_document_json(7, &serde_json::json!({ "content": "thornquill beside the tin kettle" })).unwrap();
     };
     update(&index);
+    // No fold writes its meta.json while the door is armed: the door is the commit's.
+    index.wait_dictionary_folds();
     fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
     let refused = index.commit_tagged(2);
     fail::remove("save_metas");
@@ -817,6 +838,10 @@ fn an_update_replayed_after_a_refused_tagged_commit_commits(index: ShardedHandle
     index.revert_to(1).unwrap();
     assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "brought back: the first text is the one found");
 
+    // Let go without `close`, then reopened: the replay is made by a writer of the reopened index.
+    drop(index);
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "reopened: the first text is the one found");
     update(&index);
     let replayed = index.commit_tagged(2);
     assert!(replayed.is_ok(), "the replayed update commits: {:?}", replayed.err());
@@ -828,21 +853,92 @@ fn one_shard_config() -> SchemaConfig {
     serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap()
 }
 
+/// The child and the parent share the index directory: its path is the test's own, under the temporary directory, and
+/// the parent empties it before its child runs.
+fn replay_scratch(label: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("lucivy-test-{label}-{}", std::process::id()));
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_err() {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    path
+}
+
+/// The child's path: the parent's, whose process id it does not have. One variable per test, set before the child is
+/// spawned: the child inherits it.
+fn replay_path(label: &str) -> std::path::PathBuf {
+    let var = format!("LUCIVY_TEST_REPLAY_PATH_{}", label.replace('-', "_").to_uppercase());
+    match std::env::var(&var) {
+        Ok(path) => std::path::PathBuf::from(path),
+        Err(_) => {
+            let path = replay_scratch(label);
+            std::env::set_var(&var, &path);
+            path
+        }
+    }
+}
+
 #[test]
 fn an_update_replayed_after_a_refused_tagged_commit_commits_in_files() {
-    let _scenario = fail::FailScenario::setup();
-    let dir = common::scratch("replayed-update-files");
-    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &one_shard_config()).unwrap();
-    an_update_replayed_after_a_refused_tagged_commit_commits(index);
+    const TEST: &str = "an_update_replayed_after_a_refused_tagged_commit_commits_in_files";
+    let path = replay_path("replayed-update-files");
+    an_update_replayed_after_a_refused_tagged_commit_commits(TEST, &path, |path, create| {
+        let path = path.to_str().unwrap();
+        if create { ShardedHandle::create(path, &one_shard_config()).unwrap() } else { ShardedHandle::open(path).unwrap() }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// A blob store in a directory, one file per blob: it outlives the process that wrote it, as a database would.
+struct DirBlobStore(std::path::PathBuf);
+
+impl DirBlobStore {
+    fn file(&self, index_name: &str, file_name: &str) -> std::path::PathBuf {
+        self.0.join(index_name.replace('/', "%2F")).join(file_name.replace('/', "%2F"))
+    }
+}
+
+impl lucivy_core::blob_store::BlobStore for DirBlobStore {
+    fn load(&self, index_name: &str, file_name: &str) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.file(index_name, file_name))
+    }
+    fn save(&self, index_name: &str, file_name: &str, data: &[u8]) -> std::io::Result<()> {
+        let file = self.file(index_name, file_name);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, data)
+    }
+    fn delete(&self, index_name: &str, file_name: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.file(index_name, file_name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+    fn exists(&self, index_name: &str, file_name: &str) -> std::io::Result<bool> {
+        Ok(self.file(index_name, file_name).exists())
+    }
+    fn list(&self, index_name: &str) -> std::io::Result<Vec<String>> {
+        let dir = self.0.join(index_name.replace('/', "%2F"));
+        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(Vec::new()) };
+        let mut names = Vec::new();
+        for entry in entries {
+            names.push(entry?.file_name().to_string_lossy().replace("%2F", "/"));
+        }
+        Ok(names)
+    }
 }
 
 #[test]
 fn an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs() {
-    use lucivy_core::blob_store::MemBlobStore;
     use lucivy_core::sharded_handle::BlobShardStorage;
-    let _scenario = fail::FailScenario::setup();
-    let cache = common::scratch("replayed-update-blobs");
-    let storage = BlobShardStorage::new(std::sync::Arc::new(MemBlobStore::new()), "replayed_update", cache.path());
-    let index = ShardedHandle::create_with_storage(Box::new(storage), &one_shard_config()).unwrap();
-    an_update_replayed_after_a_refused_tagged_commit_commits(index);
+    const TEST: &str = "an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs";
+    let path = replay_path("replayed-update-blobs");
+    an_update_replayed_after_a_refused_tagged_commit_commits(TEST, &path, |path, create| {
+        let store = std::sync::Arc::new(DirBlobStore(path.join("store")));
+        let storage = Box::new(BlobShardStorage::new(store, "replayed_update", path.join("cache")));
+        if create {
+            ShardedHandle::create_with_storage(storage, &one_shard_config()).unwrap()
+        } else {
+            ShardedHandle::open_with_storage(storage).unwrap()
+        }
+    });
+    let _ = std::fs::remove_dir_all(&path);
 }
