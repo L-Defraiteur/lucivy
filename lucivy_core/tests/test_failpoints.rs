@@ -887,3 +887,254 @@ fn a_search_finds_every_document_when_nothing_happens_between_its_preparation_an
         assert_eq!(found, Ok(expected), "{layout:?}: nothing at the door, every document found");
     }
 }
+
+/// **An update replayed after a refused tagged commit commits** (27 December 2026). A process makes a tagged index of
+/// one shard, commits generation 1 with a document, and dies (no `close`). The caller opens it, updates the document
+/// (deleted, then added again under the same node id), and the tagged commit of the update is refused at `save_metas`
+/// after its preparation: the shard's commit had already written the delete file of the committed segment, which no
+/// meta names. The caller brings the index back as it does after a failed tagged commit (`discard_uncommitted`, then
+/// `revert_to`), lets the handle go (its drop closes it), reopens the index, and replays the same update.
+///
+/// A shard's writer starts its opstamps at the `opstamp` of its `meta.json`, while the writer that made a commit goes
+/// on one above it, and a `close` commits once more. The refused commit is in the way of the replay when the writer
+/// that made it started from a `meta.json` that is the one of generation 1, as after a death: the update and its
+/// replay then take the same opstamps, the replayed delete the same file name. The replayed commit used to fail on
+/// `FileAlreadyExists("<segment>.<opstamp>.del")`, and the index took no delete in that segment any more.
+fn an_update_replayed_after_a_refused_tagged_commit_commits(test: &str, path: &Path, open: impl Fn(&Path, bool) -> ShardedHandle) {
+    let _scenario = fail::FailScenario::setup();
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_ok() {
+        let index = open(path, true);
+        index.add_document_json(7, &serde_json::json!({ "content": "hazelwick beside the tin kettle" })).unwrap();
+        index.commit_tagged(1).unwrap();
+        index.wait_dictionary_folds();
+        // A death: no destructor, no `close`.
+        std::process::abort();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads", "1"])
+        .env("LUCIVY_TEST_REPLAY_CHILD", "1")
+        .status().unwrap();
+    assert!(!child.success(), "the child dies after its commit of generation 1");
+
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "opened after the death: generation 1");
+    let update = |index: &ShardedHandle| {
+        index.delete_by_node_id(7).unwrap();
+        index.add_document_json(7, &serde_json::json!({ "content": "thornquill beside the tin kettle" })).unwrap();
+    };
+    update(&index);
+    // No fold writes its meta.json while the door is armed: the door is the commit's.
+    index.wait_dictionary_folds();
+    fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
+    let refused = index.commit_tagged(2);
+    fail::remove("save_metas");
+    assert!(refused.is_err(), "the door refuses the tagged commit of the update");
+    index.discard_uncommitted().unwrap();
+    index.revert_to(1).unwrap();
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "brought back: the first text is the one found");
+
+    // Let go, then reopened: the replay is made by a writer of the reopened index. The drop closes the handle, and
+    // its commit takes the opstamp the rollback brought back, the one of meta.json: the reopened writer starts there.
+    drop(index);
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "reopened: the first text is the one found");
+    update(&index);
+    let replayed = index.commit_tagged(2);
+    assert!(replayed.is_ok(), "the replayed update commits: {:?}", replayed.err());
+    assert_eq!(contains_nodes(&index, "thornquill"), vec![7], "the new text is found once");
+    assert!(contains_nodes(&index, "hazelwick").is_empty(), "the old text is gone");
+}
+
+fn one_shard_config() -> SchemaConfig {
+    serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap()
+}
+
+/// The child and the parent share the index directory: its path is the test's own, under the temporary directory, and
+/// the parent empties it before its child runs.
+fn replay_scratch(label: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("lucivy-test-{label}-{}", std::process::id()));
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_err() {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    path
+}
+
+/// The child's path: the parent's, whose process id it does not have. One variable per test, set before the child is
+/// spawned: the child inherits it.
+fn replay_path(label: &str) -> std::path::PathBuf {
+    let var = format!("LUCIVY_TEST_REPLAY_PATH_{}", label.replace('-', "_").to_uppercase());
+    match std::env::var(&var) {
+        Ok(path) => std::path::PathBuf::from(path),
+        Err(_) => {
+            let path = replay_scratch(label);
+            std::env::set_var(&var, &path);
+            path
+        }
+    }
+}
+
+#[test]
+fn an_update_replayed_after_a_refused_tagged_commit_commits_in_files() {
+    const TEST: &str = "an_update_replayed_after_a_refused_tagged_commit_commits_in_files";
+    let path = replay_path("replayed-update-files");
+    an_update_replayed_after_a_refused_tagged_commit_commits(TEST, &path, |path, create| {
+        let path = path.to_str().unwrap();
+        if create { ShardedHandle::create(path, &one_shard_config()).unwrap() } else { ShardedHandle::open(path).unwrap() }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// A blob store in a directory, one file per blob: it outlives the process that wrote it, as a database would.
+struct DirBlobStore(std::path::PathBuf);
+
+impl DirBlobStore {
+    fn file(&self, index_name: &str, file_name: &str) -> std::path::PathBuf {
+        self.0.join(index_name.replace('/', "%2F")).join(file_name.replace('/', "%2F"))
+    }
+}
+
+impl lucivy_core::blob_store::BlobStore for DirBlobStore {
+    fn load(&self, index_name: &str, file_name: &str) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.file(index_name, file_name))
+    }
+    fn save(&self, index_name: &str, file_name: &str, data: &[u8]) -> std::io::Result<()> {
+        let file = self.file(index_name, file_name);
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, data)
+    }
+    fn delete(&self, index_name: &str, file_name: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.file(index_name, file_name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+    fn exists(&self, index_name: &str, file_name: &str) -> std::io::Result<bool> {
+        Ok(self.file(index_name, file_name).exists())
+    }
+    fn list(&self, index_name: &str) -> std::io::Result<Vec<String>> {
+        let dir = self.0.join(index_name.replace('/', "%2F"));
+        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(Vec::new()) };
+        let mut names = Vec::new();
+        for entry in entries {
+            names.push(entry?.file_name().to_string_lossy().replace("%2F", "/"));
+        }
+        Ok(names)
+    }
+}
+
+#[test]
+fn an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs() {
+    use lucivy_core::sharded_handle::BlobShardStorage;
+    const TEST: &str = "an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs";
+    let path = replay_path("replayed-update-blobs");
+    an_update_replayed_after_a_refused_tagged_commit_commits(TEST, &path, |path, create| {
+        let store = std::sync::Arc::new(DirBlobStore(path.join("store")));
+        let storage = Box::new(BlobShardStorage::new(store, "replayed_update", path.join("cache")));
+        if create {
+            ShardedHandle::create_with_storage(storage, &one_shard_config()).unwrap()
+        } else {
+            ShardedHandle::open_with_storage(storage).unwrap()
+        }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// The delete file the next delete in the single segment of a shard whose meta is `meta` will write, for a writer started
+/// from the disk that deletes, adds, then commits. Its opstamps start at the `opstamp` of the shard's `meta.json`
+/// (`IndexWriter::new`): the delete takes it, the add the next one, the shard's commit the one after; the commit's
+/// `purge_deletes` writes the delete file of the segment under the commit's opstamp, `<segment>.<opstamp>.del`.
+fn next_delete_file(meta: &ld_lucivy::index::IndexMeta) -> std::path::PathBuf {
+    assert_eq!(meta.segments.len(), 1, "one committed segment in the shard");
+    std::path::PathBuf::from(format!("{}.{}.del", meta.segments[0].id().uuid_string(), meta.opstamp + 2))
+}
+
+/// **An index left with an orphan delete file by a former version takes its first delete, without a rebuild**
+/// (27 December 2026). Before the fix, a commit refused after its preparation left `<segment>.<opstamp>.del` in a shard,
+/// which no meta names, and the next delete in that segment at the same opstamp failed on `FileAlreadyExists`, at every
+/// commit. A process makes that state without the former version: a tagged index of one shard, generation 1 committed
+/// with a document, then a file written through the shard's directory at the exact name the next delete in its segment
+/// will write, and it dies. Its bytes are not a delete file: nothing reads them.
+///
+/// The index opened takes the update: the tagged commit answers Ok, the new text is found once and the old one never,
+/// and nothing was rebuilt: the shard's committed segment is the same, its document deleted by a delete file of the
+/// orphan's name, the new document in a segment of its own.
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete(test: &str, path: &Path, open: impl Fn(&Path, bool) -> ShardedHandle) {
+    use ld_lucivy::directory::{Directory, TerminatingWrite};
+    use ld_lucivy::index::SegmentComponent;
+    use std::io::Write;
+    let _scenario = fail::FailScenario::setup();
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_ok() {
+        let index = open(path, true);
+        index.add_document_json(12, &serde_json::json!({ "content": "saltmarrow under the copper ladle" })).unwrap();
+        // A second document that stays: a segment whose every document is deleted leaves the searchable ones, and the
+        // segment kept would then not be seen.
+        index.add_document_json(13, &serde_json::json!({ "content": "brindleworth beside the copper ladle" })).unwrap();
+        index.commit_tagged(1).unwrap();
+        index.wait_dictionary_folds();
+        // What the former version left after a refused commit: a file no meta names, in the shard's managed
+        // directory, where the next delete of the segment writes.
+        let shard = &index.shard(0).unwrap().index;
+        let orphan = next_delete_file(&shard.load_metas().unwrap());
+        let mut file = shard.directory().open_write(&orphan).unwrap();
+        file.write_all(b"not a delete file").unwrap();
+        file.terminate().unwrap();
+        // A death: no destructor, no `close`.
+        std::process::abort();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads", "1"])
+        .env("LUCIVY_TEST_REPLAY_CHILD", "1")
+        .status().unwrap();
+    assert!(!child.success(), "the child dies after its commit of generation 1 and the orphan");
+
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "saltmarrow"), vec![12], "opened after the death: generation 1");
+    let shard = &index.shard(0).unwrap().index;
+    let orphan = next_delete_file(&shard.load_metas().unwrap());
+    assert!(shard.directory().exists(&orphan).unwrap(), "the orphan delete file is there when the delete comes");
+    let planted = shard.directory().atomic_read(&orphan).unwrap();
+    let segment_id = shard.searchable_segment_metas().unwrap()[0].id();
+
+    index.delete_by_node_id(12).unwrap();
+    index.add_document_json(12, &serde_json::json!({ "content": "fennickle under the copper ladle" })).unwrap();
+    let committed = index.commit_tagged(2);
+    assert!(committed.is_ok(), "the first commit with a delete commits: {:?}", committed.err());
+    assert_eq!(contains_nodes(&index, "fennickle"), vec![12], "the new text is found once");
+    assert!(contains_nodes(&index, "saltmarrow").is_empty(), "the old text is gone");
+
+    let after = shard.searchable_segment_metas().unwrap();
+    assert_eq!(after.len(), 2, "no rebuild: the committed segment and the one of the new document");
+    let kept = after.iter().find(|s| s.id() == segment_id).expect("the committed segment is still the same");
+    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (2, 1), "its document is deleted in place, not reindexed");
+    assert_eq!(contains_nodes(&index, "brindleworth"), vec![13], "the document that stays is still found");
+    assert_eq!(kept.relative_path(SegmentComponent::Delete), orphan, "its delete file has the orphan's name: the orphan was in its way");
+    assert_ne!(shard.directory().atomic_read(&orphan).unwrap(), planted, "the file of that name is the commit's own now");
+}
+
+#[test]
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_files() {
+    const TEST: &str = "an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_files";
+    let path = replay_path("orphan-delete-files");
+    an_index_left_with_an_orphan_delete_file_takes_its_first_delete(TEST, &path, |path, create| {
+        let path = path.to_str().unwrap();
+        if create { ShardedHandle::create(path, &one_shard_config()).unwrap() } else { ShardedHandle::open(path).unwrap() }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_blobs() {
+    use lucivy_core::sharded_handle::BlobShardStorage;
+    const TEST: &str = "an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_blobs";
+    let path = replay_path("orphan-delete-blobs");
+    an_index_left_with_an_orphan_delete_file_takes_its_first_delete(TEST, &path, |path, create| {
+        let store = std::sync::Arc::new(DirBlobStore(path.join("store")));
+        let storage = Box::new(BlobShardStorage::new(store, "orphan_delete", path.join("cache")));
+        if create {
+            ShardedHandle::create_with_storage(storage, &one_shard_config()).unwrap()
+        } else {
+            ShardedHandle::open_with_storage(storage).unwrap()
+        }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
