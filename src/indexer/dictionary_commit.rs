@@ -183,9 +183,13 @@ pub(crate) fn fold_new_texts(
             r?;
         }
         sync_ms = t.elapsed().as_secs_f64() * 1e3;
-    } else if fold.begin() {
+    } else {
+        // The fold stays with its slot until its task, or a wait on a scheduler thread, runs it (27 December 2026).
         let shared = shared.clone();
-        submit_fold_task(Box::new(move || run_fold(&shared.index, self_ref)));
+        if fold.begin_queued(Box::new(move || run_fold(&shared.index, self_ref))) {
+            let queued = fold.clone();
+            submit_fold_task(Box::new(move || queued.run_queued()));
+        }
     }
     if verbose {
         eprintln!("[dictionary] commit: {new_texts} new texts in {} pair(s) named in {named_ms:.0} ms{}; since last commit: {}",
