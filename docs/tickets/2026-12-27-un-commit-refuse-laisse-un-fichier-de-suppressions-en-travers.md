@@ -61,8 +61,12 @@ La voie (b) est retenue :
   un tel refus.
 
 « Nommé par une meta » se mesure comme le ramassage mesure les fichiers vivants : le `meta.json` vivant, et la meta de
-chaque génération étiquetée gardée (`generations.json`). Une meta illisible compte comme nommant le fichier : l'écriture
-refuse alors, comme avant. En mémoire, seule l'entrée qu'on avance pourrait nommer ce fichier ; son opstamp de
+chaque génération étiquetée gardée (`generations.json`) qui en a une. Une génération listée sans fichier de meta ne nomme
+rien par elle-même : un `commit_tagged` liste sa génération avant son commit et n'écrit sa meta qu'après, et depuis 4.6
+un shard sans changement dans une génération n'en a pas de meta (son plancher, lu à son tour, en tient lieu). La
+première version de la correction comptait une telle génération comme nommant le fichier : la reprise d'un
+`commit_tagged` refusé restait rouge en `lucivy_core`. Une meta qui existe et ne se lit pas compte comme nommant le
+fichier : l'écriture refuse alors, comme avant. En mémoire, seule l'entrée qu'on avance pourrait nommer ce fichier ; son opstamp de
 suppressions n'est pas celui-ci, sinon `advance_deletes` serait déjà sortie. Le gestionnaire de segments ne tient qu'une
 entrée par segment.
 
