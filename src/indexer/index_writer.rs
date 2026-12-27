@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use common::BitSet;
@@ -9,7 +10,7 @@ use super::operation::{AddOperation, UserOperation};
 use super::segment_updater::SegmentUpdater;
 use super::{AddBatch, PreparedCommit};
 use crate::actor::{Envelope, Message};
-use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite};
+use crate::directory::{Directory, DirectoryLock, GarbageCollectionResult, TerminatingWrite};
 use crate::error::LucivyError;
 use crate::fastfield::write_alive_bitset;
 use crate::index::{Index, Segment, SegmentComponent, SegmentId, SegmentMeta, SegmentReader};
@@ -190,12 +191,54 @@ pub fn advance_deletes(
     if num_deleted_docs > num_deleted_docs_before {
         // There are new deletes. We need to write a new delete file.
         segment = segment.with_delete_meta(num_deleted_docs, target_opstamp);
+        remove_orphan_delete_file(segment.index(), &segment.relative_path(SegmentComponent::Delete))?;
         let mut alive_doc_file = segment.open_write(SegmentComponent::Delete)?;
         write_alive_bitset(&alive_bitset, &mut alive_doc_file)?;
         alive_doc_file.terminate()?;
     }
 
     segment_entry.set_meta(segment.meta().clone());
+    Ok(())
+}
+
+/// **A delete file no meta names, in the way of the one about to be written** (27 December 2026). A commit refused
+/// after its preparation (`purge_deletes`, before `save_metas`) has written `<segment>.<opstamp>.del`, and no
+/// `meta.json` names it; a rollback, or a revert to an older tagged generation, brings the writer's opstamps back, and
+/// the next delete in that segment lands on the same opstamp, so on the same file name. The write used to fail on
+/// `FileAlreadyExists`, at every commit after: the index took no delete in that segment any more. The collection does
+/// not take it either: every file of a segment still in the inventory is kept.
+///
+/// The file is removed only if no meta names it, by the measure the collection uses for living files: the live
+/// `meta.json` and the meta of every kept tagged generation. A meta that cannot be read counts as naming it: the write
+/// then refuses, as before. In RAM, the only meta that could name this file is the entry being advanced, whose
+/// delete opstamp is not this one (else `advance_deletes` returned early): the segment manager holds one entry per
+/// segment.
+fn remove_orphan_delete_file(index: &Index, path: &Path) -> crate::Result<()> {
+    let directory = index.directory();
+    if !directory.exists(path)? {
+        return Ok(());
+    }
+    let names_it = |meta: &crate::index::IndexMeta| {
+        meta.segments.iter().any(|segment_meta| {
+            segment_meta.delete_opstamp().is_some() && segment_meta.relative_path(SegmentComponent::Delete) == path
+        })
+    };
+    let Ok(live) = index.read_metas() else { return Ok(()) };
+    if names_it(&live) {
+        return Ok(());
+    }
+    for g in crate::index::kept_tagged_generations(directory) {
+        let kept = directory.atomic_read(&crate::index::tagged_meta_path(g)).ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|json| index.parse_metas(&json).ok());
+        match kept {
+            Some(kept) if !names_it(&kept) => {}
+            _ => return Ok(()),
+        }
+    }
+    warn!("{}: a delete file no meta names (left by a refused commit), replaced by this commit's", path.display());
+    directory.delete(path).map_err(|e| LucivyError::SystemError(format!(
+        "{}: a delete file no meta names could not be removed: {e}", path.display())))?;
     Ok(())
 }
 
@@ -2905,6 +2948,55 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// A delete file is removed in the way of a new one only if no meta names it (27 December 2026): never the one
+    /// the live `meta.json` names, never one only a kept tagged generation names; one no meta names is removed.
+    #[test]
+    fn a_delete_file_a_meta_names_is_never_removed_one_no_meta_names_is() -> crate::Result<()> {
+        use crate::directory::Directory;
+        use crate::index::SegmentComponent;
+        let mut schema_builder = schema::Schema::builder();
+        let key = schema_builder.add_text_field("key", STRING);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::<NoMergePolicy>::default());
+        for k in ["lantern-a", "lantern-b", "lantern-c"] {
+            writer.add_document(doc!(key => k))?;
+        }
+        writer.commit()?;
+        writer.delete_term(Term::from_field_text(key, "lantern-a"));
+        writer.commit()?;
+        let delete_file = |index: &Index| -> crate::Result<(crate::index::SegmentId, crate::Opstamp, std::path::PathBuf)> {
+            let meta = index.load_metas()?;
+            let segment = meta.segments.iter().find(|m| m.delete_opstamp().is_some()).expect("a segment with deletes");
+            Ok((segment.id(), segment.delete_opstamp().unwrap(), segment.relative_path(SegmentComponent::Delete)))
+        };
+        let (segment_id, first_opstamp, first) = delete_file(&index)?;
+        let directory = index.directory();
+
+        // Named by the live meta.json: kept.
+        super::remove_orphan_delete_file(&index, &first)?;
+        assert!(directory.exists(&first)?, "the delete file meta.json names is kept");
+
+        // Named only by a kept tagged generation: kept.
+        directory.atomic_write(&crate::index::tagged_meta_path(1), &directory.atomic_read(std::path::Path::new("meta.json"))?)?;
+        directory.atomic_write(std::path::Path::new(crate::index::TAGGED_GENERATIONS_FILE), br#"{"kept":[1],"current":1}"#)?;
+        writer.delete_term(Term::from_field_text(key, "lantern-b"));
+        writer.commit()?;
+        let (_, second_opstamp, second) = delete_file(&index)?;
+        assert_ne!(second, first, "the second delete has its own file");
+        assert!(second_opstamp > first_opstamp);
+        assert!(directory.exists(&first)?, "the first delete file is still there, named by the kept generation");
+        super::remove_orphan_delete_file(&index, &first)?;
+        assert!(directory.exists(&first)?, "the delete file a kept generation names is kept");
+
+        // Named by no meta: removed.
+        let orphan = std::path::PathBuf::from(format!("{}.{}.del", segment_id.uuid_string(), second_opstamp + 1_000));
+        directory.atomic_write(&orphan, b"left by a refused commit")?;
+        super::remove_orphan_delete_file(&index, &orphan)?;
+        assert!(!directory.exists(&orphan)?, "the delete file no meta names is removed");
         Ok(())
     }
 }
