@@ -798,7 +798,7 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents()
 /// (deleted, then added again under the same node id), and the tagged commit of the update is refused at `save_metas`
 /// after its preparation: the shard's commit had already written the delete file of the committed segment, which no
 /// meta names. The caller brings the index back as it does after a failed tagged commit (`discard_uncommitted`, then
-/// `revert_to`), lets the handle go, reopens the index, and replays the same update.
+/// `revert_to`), lets the handle go (its drop closes it), reopens the index, and replays the same update.
 ///
 /// A shard's writer starts its opstamps at the `opstamp` of its `meta.json`, while the writer that made a commit goes
 /// on one above it, and a `close` commits once more. The refused commit is in the way of the replay when the writer
@@ -838,7 +838,8 @@ fn an_update_replayed_after_a_refused_tagged_commit_commits(test: &str, path: &P
     index.revert_to(1).unwrap();
     assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "brought back: the first text is the one found");
 
-    // Let go without `close`, then reopened: the replay is made by a writer of the reopened index.
+    // Let go, then reopened: the replay is made by a writer of the reopened index. The drop closes the handle, and
+    // its commit takes the opstamp the rollback brought back, the one of meta.json: the reopened writer starts there.
     drop(index);
     let index = open(path, false);
     assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "reopened: the first text is the one found");
