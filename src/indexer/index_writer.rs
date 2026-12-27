@@ -209,8 +209,8 @@ pub fn advance_deletes(
 /// not take it either: every file of a segment still in the inventory is kept.
 ///
 /// The file is removed only if no meta names it, by the measure the collection uses for living files: the live
-/// `meta.json` and the meta of every kept tagged generation. A meta that cannot be read counts as naming it: the write
-/// then refuses, as before. In RAM, the only meta that could name this file is the entry being advanced, whose
+/// `meta.json` and the meta of every kept tagged generation that has one. A meta that exists and cannot be read counts
+/// as naming it: the write then refuses, as before. In RAM, the only meta that could name this file is the entry being advanced, whose
 /// delete opstamp is not this one (else `advance_deletes` returned early): the segment manager holds one entry per
 /// segment.
 fn remove_orphan_delete_file(index: &Index, path: &Path) -> crate::Result<()> {
@@ -228,6 +228,12 @@ fn remove_orphan_delete_file(index: &Index, path: &Path) -> crate::Result<()> {
         return Ok(());
     }
     for g in crate::index::kept_tagged_generations(directory) {
+        // A kept generation without a meta file names nothing by itself: a tagged commit lists its generation before
+        // its commit and writes its meta after (the replay of a refused one does too), and since 4.6 a shard that took
+        // no change in a generation has no meta of it, its floor stands for it, and is read in its turn.
+        if !directory.exists(&crate::index::tagged_meta_path(g))? {
+            continue;
+        }
         let kept = directory.atomic_read(&crate::index::tagged_meta_path(g)).ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|json| index.parse_metas(&json).ok());
@@ -2992,7 +2998,10 @@ mod tests {
         super::remove_orphan_delete_file(&index, &first)?;
         assert!(directory.exists(&first)?, "the delete file a kept generation names is kept");
 
-        // Named by no meta: removed.
+        // Named by no meta, while generations.json lists a generation whose meta is not written yet (a tagged commit
+        // lists it before its commit): removed.
+        directory.atomic_write(std::path::Path::new(crate::index::TAGGED_GENERATIONS_FILE), br#"{"kept":[1,2],"current":1}"#)?;
+        assert!(!directory.exists(&crate::index::tagged_meta_path(2))?);
         let orphan = std::path::PathBuf::from(format!("{}.{}.del", segment_id.uuid_string(), second_opstamp + 1_000));
         directory.atomic_write(&orphan, b"left by a refused commit")?;
         super::remove_orphan_delete_file(&index, &orphan)?;
