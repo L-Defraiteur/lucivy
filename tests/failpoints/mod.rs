@@ -1889,3 +1889,127 @@ fn test_failpoints_a_collection_that_fails_after_the_meta_never_fails_the_commit
     assert_eq!(found, 1, "and its word is found after a reopen");
     Ok(())
 }
+
+/// **A wait for the dictionary fold keeps no scheduler thread** (27 December 2026).
+///
+/// A commit of a shard dictionary queues its fold as a task of the scheduler, marked running from that moment. A new
+/// writer waits for the fold of its index before it reads the dictionary (`IndexWriter::new`), and that wait slept on
+/// a condition variable. Made on a scheduler thread — the commit of a lazy writer, a writer rebuilt after a revert or
+/// a delta — it kept its thread while the fold sat in the queue: as many such writers at once as scheduler threads,
+/// and nothing ran any more, whatever that number.
+///
+/// The state is made by the door `dictionary_commit::hold_fold_task`: each commit's fold is kept out of the queue,
+/// marked running. Then every scheduler thread is held by one task of the test, which makes a writer for each of its
+/// indexes in turn; once they all reached their first one, the folds are let into the queue. The child, with its own
+/// number of scheduler threads, must end well within its bound.
+fn every_scheduler_thread_makes_writers_while_their_folds_are_queued(threads: usize, per_thread: usize) {
+    use std::sync::{mpsc, Arc, Barrier};
+    use ld_lucivy::actor::scheduler::global_scheduler;
+    use ld_lucivy::actor::Priority;
+    use ld_lucivy::indexer::IndexWriterOptions;
+
+    let writer_options = || IndexWriterOptions::builder()
+        .memory_budget_per_thread(20_000_000)
+        .drop_wait(std::time::Duration::from_millis(100))
+        .build();
+    fail::cfg("dictionary_commit::hold_fold_task", "return").unwrap();
+    let mut indexes: Vec<Vec<Index>> = Vec::new();
+    for t in 0..threads {
+        let mut own = Vec::new();
+        for i in 0..per_thread {
+            let mut builder = Schema::builder();
+            let text = builder.add_text_field("text", TEXT);
+            let index = dictionary_index(builder.build());
+            let mut writer: IndexWriter = index.writer_with_options(writer_options()).unwrap();
+            writer.add_document(doc!(text => format!("bramblewick {t} beside the cistern {i}"))).unwrap();
+            writer.commit().unwrap();
+            assert!(index.dictionary_fold().in_flight(), "the commit's fold is marked running, its task held");
+            drop(writer);
+            own.push(index);
+        }
+        indexes.push(own);
+    }
+    fail::remove("dictionary_commit::hold_fold_task");
+
+    let barrier = Arc::new(Barrier::new(threads));
+    let (reached, reached_rx) = mpsc::channel();
+    let (done, done_rx) = mpsc::channel();
+    for (t, own) in indexes.into_iter().enumerate() {
+        let barrier = barrier.clone();
+        let reached = reached.clone();
+        let done = done.clone();
+        let _ = global_scheduler().submit_task(Priority::Low, move || {
+            // Every scheduler thread is held by one of these tasks from here on.
+            barrier.wait();
+            for (i, index) in own.iter().enumerate() {
+                if i == 0 {
+                    reached.send(t).unwrap();
+                }
+                // The fold of this index is waited for here, on a scheduler thread.
+                let writer: IndexWriter = index.writer_with_options(writer_options()).unwrap();
+                drop(writer);
+            }
+            done.send(t).unwrap();
+        });
+    }
+    for _ in 0..threads {
+        reached_rx.recv().unwrap();
+    }
+    // Each task is now in, or about to be in, the wait for its first fold.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let let_in = ld_lucivy::indexer::release_held_fold_tasks();
+    assert_eq!(let_in, threads * per_thread, "one held fold task per commit");
+    for _ in 0..threads {
+        done_rx.recv().unwrap();
+    }
+}
+
+const FOLD_WAIT_CHILD: &str = "LUCIVY_TEST_FOLD_WAIT_CHILD";
+
+/// The test `name` run again in a child with `threads` scheduler threads; it must end, well, within 60 s.
+fn fold_waits_in_a_child(name: &str, threads: usize, per_thread: usize) {
+    use std::time::{Duration, Instant};
+    if std::env::var(FOLD_WAIT_CHILD).is_ok() {
+        let _scenario = fail::FailScenario::setup();
+        every_scheduler_thread_makes_writers_while_their_folds_are_queued(threads, per_thread);
+        return;
+    }
+    let bound = Duration::from_secs(60);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads", "1"])
+        .env(FOLD_WAIT_CHILD, "1")
+        .env("LUCIVY_SCHEDULER_THREADS", threads.to_string())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "the child failed: {status}");
+            return;
+        }
+        if start.elapsed() > bound {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{threads} scheduler thread(s), {per_thread} writer(s) each made while its fold is queued: nothing ended \
+                 within {bound:?} — the waits for the folds kept every thread, and the folds stayed in the queue"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn test_failpoints_one_scheduler_thread_makes_a_writer_while_its_fold_is_queued() {
+    fold_waits_in_a_child("test_failpoints_one_scheduler_thread_makes_a_writer_while_its_fold_is_queued", 1, 1);
+}
+
+#[test]
+fn test_failpoints_four_scheduler_threads_make_four_writers_while_their_folds_are_queued() {
+    fold_waits_in_a_child("test_failpoints_four_scheduler_threads_make_four_writers_while_their_folds_are_queued", 4, 1);
+}
+
+#[test]
+fn test_failpoints_four_scheduler_threads_make_forty_writers_while_their_folds_are_queued() {
+    fold_waits_in_a_child("test_failpoints_four_scheduler_threads_make_forty_writers_while_their_folds_are_queued", 4, 10);
+}

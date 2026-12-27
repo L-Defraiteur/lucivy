@@ -185,10 +185,7 @@ pub(crate) fn fold_new_texts(
         sync_ms = t.elapsed().as_secs_f64() * 1e3;
     } else if fold.begin() {
         let shared = shared.clone();
-        crate::actor::scheduler::global_scheduler().submit_task(crate::actor::Priority::High, move || {
-            run_fold(&shared.index, self_ref);
-            Ok::<(), crate::LucivyError>(())
-        });
+        submit_fold_task(Box::new(move || run_fold(&shared.index, self_ref)));
     }
     if verbose {
         eprintln!("[dictionary] commit: {new_texts} new texts in {} pair(s) named in {named_ms:.0} ms{}; since last commit: {}",
@@ -197,6 +194,41 @@ pub(crate) fn fold_new_texts(
             crate::suffix_fst::dictionary::stats::take());
     }
     Ok(())
+}
+
+/// The task that runs a fold, queued on the scheduler.
+fn submit_fold_task(task: Box<dyn FnOnce() + Send>) {
+    // Test door: the task is kept out of the queue until the test lets it in (`release_held_fold_tasks`), the fold
+    // marked running meanwhile — what a fold queued behind busy scheduler threads is.
+    #[cfg(feature = "failpoints")]
+    if fail::eval("dictionary_commit::hold_fold_task", |_| ()).is_some() {
+        held_fold_tasks().lock().unwrap().push(task);
+        return;
+    }
+    crate::actor::scheduler::global_scheduler().submit_task(crate::actor::Priority::High, move || {
+        task();
+        Ok::<(), crate::LucivyError>(())
+    });
+}
+
+#[cfg(feature = "failpoints")]
+fn held_fold_tasks() -> &'static std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The fold tasks the door `dictionary_commit::hold_fold_task` kept, queued now on the scheduler: how many.
+#[cfg(feature = "failpoints")]
+pub fn release_held_fold_tasks() -> usize {
+    let held: Vec<_> = std::mem::take(&mut *held_fold_tasks().lock().unwrap());
+    let n = held.len();
+    for task in held {
+        crate::actor::scheduler::global_scheduler().submit_task(crate::actor::Priority::High, move || {
+            task();
+            Ok::<(), crate::LucivyError>(())
+        });
+    }
+    n
 }
 
 fn live_dictionary(index: &Index) -> crate::Result<Arc<SfxDictionary>> {
