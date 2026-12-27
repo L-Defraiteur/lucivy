@@ -1889,3 +1889,68 @@ fn test_failpoints_a_collection_that_fails_after_the_meta_never_fails_the_commit
     assert_eq!(found, 1, "and its word is found after a reopen");
     Ok(())
 }
+
+/// The documents of `index` whose `field` holds `word`, deleted ones left out (`doc_freq` counts them).
+fn live_docs_with(index: &Index, field: ld_lucivy::schema::Field, word: &str) -> ld_lucivy::Result<usize> {
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::query::TermQuery;
+    use ld_lucivy::schema::IndexRecordOption;
+    let query = TermQuery::new(Term::from_field_text(field, word), IndexRecordOption::Basic);
+    index.reader()?.searcher().search(&query, &Count)
+}
+
+/// An update (a delete, then an add) whose commit is refused at `save_metas`, rolled back, then replayed and
+/// committed. The refused commit had already written the delete file of the committed segment
+/// (`<segment>.<opstamp>.del`, in `purge_deletes`), and no `meta.json` names it; the rollback brings the opstamps back
+/// to the last commit, so the replayed delete lands on the same opstamp and the same file name. The replayed commit
+/// used to fail on `FileAlreadyExists`, and every later commit with a delete in that segment with it.
+fn an_update_replayed_after_a_refused_commit_commits(index: Index) -> ld_lucivy::Result<()> {
+    let schema = index.schema();
+    let key = schema.get_field("key").unwrap();
+    let text = schema.get_field("text").unwrap();
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(key => "parcel-7", text => "hazelwick beside the tin kettle"))?;
+    writer.commit()?;
+    // No fold writes its meta.json while the door is armed: the door is the commit's.
+    index.dictionary_fold().wait_settled();
+
+    let update = |writer: &IndexWriter| -> ld_lucivy::Result<()> {
+        writer.delete_term(Term::from_field_text(key, "parcel-7"));
+        writer.add_document(doc!(key => "parcel-7", text => "thornquill beside the tin kettle"))?;
+        Ok(())
+    };
+    update(&writer)?;
+    fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
+    let refused = writer.commit();
+    fail::remove("save_metas");
+    assert!(refused.is_err(), "the door refuses the first commit of the update");
+    writer.rollback()?;
+    assert_eq!(live_docs_with(&index, text, "hazelwick")?, 1, "rolled back: the first text is still the one found");
+
+    update(&writer)?;
+    let replayed = writer.commit();
+    assert!(replayed.is_ok(), "the replayed update commits: {:?}", replayed.err());
+    assert_eq!(live_docs_with(&index, text, "thornquill")?, 1, "the new text is found once");
+    assert_eq!(live_docs_with(&index, text, "hazelwick")?, 0, "the old text is gone");
+    Ok(())
+}
+
+fn keyed_schema() -> Schema {
+    let mut schema_builder = Schema::builder();
+    schema_builder.add_text_field("key", ld_lucivy::schema::STRING);
+    schema_builder.add_text_field("text", TEXT);
+    schema_builder.build()
+}
+
+#[test]
+fn test_failpoints_an_update_replayed_after_a_refused_commit_commits_in_files() -> ld_lucivy::Result<()> {
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    an_update_replayed_after_a_refused_commit_commits(Index::create_in_dir(dir.path(), keyed_schema())?)
+}
+
+#[test]
+fn test_failpoints_an_update_replayed_after_a_refused_commit_commits_in_ram() -> ld_lucivy::Result<()> {
+    let _scenario = fail::FailScenario::setup();
+    an_update_replayed_after_a_refused_commit_commits(Index::create_in_ram(keyed_schema()))
+}

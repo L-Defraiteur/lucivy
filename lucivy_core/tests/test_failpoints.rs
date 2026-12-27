@@ -792,3 +792,57 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents()
     assert_eq!(before, after, "the same documents as after the fold");
     index.close().unwrap();
 }
+
+/// **An update replayed after a refused tagged commit commits** (27 December 2026). A document is updated (deleted,
+/// then added again under the same node id), and the tagged commit of the update is refused at `save_metas`: the
+/// shard's commit had already written the delete file of the committed segment, which no meta names. The caller
+/// brings the index back as it does after a failed tagged commit (`discard_uncommitted`, then `revert_to`), and
+/// replays the same update: its delete lands on the same opstamp, so on the same file name. The replayed commit used to
+/// fail on `FileAlreadyExists`, and the index took no delete in that segment any more.
+fn an_update_replayed_after_a_refused_tagged_commit_commits(index: ShardedHandle) {
+    index.add_document_json(7, &serde_json::json!({ "content": "hazelwick beside the tin kettle" })).unwrap();
+    index.commit_tagged(1).unwrap();
+    // No fold writes its meta.json while the door is armed: the door is the commit's.
+    index.wait_dictionary_folds();
+    let update = |index: &ShardedHandle| {
+        index.delete_by_node_id(7).unwrap();
+        index.add_document_json(7, &serde_json::json!({ "content": "thornquill beside the tin kettle" })).unwrap();
+    };
+    update(&index);
+    fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
+    let refused = index.commit_tagged(2);
+    fail::remove("save_metas");
+    assert!(refused.is_err(), "the door refuses the tagged commit of the update");
+    index.discard_uncommitted().unwrap();
+    index.revert_to(1).unwrap();
+    assert_eq!(contains_nodes(&index, "hazelwick"), vec![7], "brought back: the first text is the one found");
+
+    update(&index);
+    let replayed = index.commit_tagged(2);
+    assert!(replayed.is_ok(), "the replayed update commits: {:?}", replayed.err());
+    assert_eq!(contains_nodes(&index, "thornquill"), vec![7], "the new text is found once");
+    assert!(contains_nodes(&index, "hazelwick").is_empty(), "the old text is gone");
+}
+
+fn one_shard_config() -> SchemaConfig {
+    serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap()
+}
+
+#[test]
+fn an_update_replayed_after_a_refused_tagged_commit_commits_in_files() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("replayed-update-files");
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &one_shard_config()).unwrap();
+    an_update_replayed_after_a_refused_tagged_commit_commits(index);
+}
+
+#[test]
+fn an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs() {
+    use lucivy_core::blob_store::MemBlobStore;
+    use lucivy_core::sharded_handle::BlobShardStorage;
+    let _scenario = fail::FailScenario::setup();
+    let cache = common::scratch("replayed-update-blobs");
+    let storage = BlobShardStorage::new(std::sync::Arc::new(MemBlobStore::new()), "replayed_update", cache.path());
+    let index = ShardedHandle::create_with_storage(Box::new(storage), &one_shard_config()).unwrap();
+    an_update_replayed_after_a_refused_tagged_commit_commits(index);
+}
