@@ -854,13 +854,12 @@ fn one_shard_config() -> SchemaConfig {
     serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 1 })).unwrap()
 }
 
-/// The child and the parent share the index directory: its path is the test's own, under the temporary directory, and
-/// the parent empties it before its child runs.
+/// The child and the parent share the index directory: a fresh one of the parent's (`common::scratch`), kept past this
+/// call — the guard is not dropped — and removed by the test at its end.
 fn replay_scratch(label: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("lucivy-test-{label}-{}", std::process::id()));
-    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_err() {
-        let _ = std::fs::remove_dir_all(&path);
-    }
+    let dir = common::scratch(label);
+    let path = dir.path().to_path_buf();
+    std::mem::forget(dir);
     path
 }
 
