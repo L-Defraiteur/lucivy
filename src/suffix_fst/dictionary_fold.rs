@@ -14,12 +14,25 @@ use std::sync::{Condvar, Mutex};
 /// A fold claimed and not started yet (`DictionaryFold::begin_queued`).
 type QueuedFold = Box<dyn FnOnce() + Send>;
 
+/// Run a queued fold; its panic stays in it (27 December 2026, reviewer-5): it is said, and the wait or the task that
+/// ran it goes on. Its slot is already free: the fold's `FoldSlot` released it while unwinding.
+fn run_caught(fold: QueuedFold) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fold)) {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic without a message".to_string());
+        eprintln!("[dictionary] background fold failed: it panicked ({what}); its pairs stay pending");
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// A fold task is running.
     in_flight: bool,
     /// **The fold queued and not started yet** (27 December 2026): whoever takes it first runs it — the task queued
-    /// for it, or a wait on a scheduler thread (`run_queued_here`). A wait that slept there kept its thread while the
+    /// for it, or a wait on a scheduler thread (`queued_for_this_wait`). A wait that slept there kept its thread while the
     /// fold sat in the queue behind it: as many such waits at once as scheduler threads, and nothing ran any more.
     queued: Option<QueuedFold>,
     /// The live dictionary was swapped since `wait` last returned true.
@@ -142,23 +155,41 @@ impl DictionaryFold {
         true
     }
 
-    /// Run here the fold `begin_queued` kept, if nobody took it yet: what its task does, and a wait on a scheduler
-    /// thread before it sleeps.
+    /// Run here the fold `begin_queued` kept, if nobody took it yet: what its task does.
     pub fn run_queued(&self) {
         let fold = self.inner.lock().unwrap().queued.take();
         if let Some(fold) = fold {
-            fold();
+            run_caught(fold);
         }
     }
 
-    /// `run_queued`, on a thread that must not sleep while the fold sits in the queue: a scheduler thread, or the only
-    /// thread of a single-threaded scheduler. Elsewhere the wait sleeps, and a scheduler thread runs the fold.
-    fn run_queued_here(&self) {
-        if crate::actor::scheduler::is_scheduler_thread()
-            || crate::actor::scheduler::global_scheduler().is_single_threaded()
-        {
-            self.run_queued();
+    /// **The fold this wait runs itself, taken under the lock it sleeps on** (27 December 2026): looked at before each
+    /// sleep, so that a fold queued while the wait slept — the former one ended, another commit queued the next before
+    /// the wait took its lock again — is never left behind it (reviewer-5's reading of `a213927`). Taken on a thread
+    /// that must not sleep while the fold sits in the queue: a scheduler thread, or the only thread of a
+    /// single-threaded scheduler. A `bounded` wait (a search's, a dropped writer's) takes it on the only thread of a
+    /// single-threaded scheduler alone: elsewhere its bound holds, and past it the wait gives up, as before.
+    fn queued_for_this_wait(inner: &mut Inner, bounded: bool) -> Option<QueuedFold> {
+        inner.queued.as_ref()?;
+        let single = crate::actor::scheduler::global_scheduler().is_single_threaded();
+        let scheduler_thread = crate::actor::scheduler::is_scheduler_thread();
+        if single || (!bounded && scheduler_thread) {
+            inner.queued.take()
+        } else {
+            None
         }
+    }
+
+    /// Test door (`failpoints`): the running fold ends and the next one is queued under one lock — what a commit that
+    /// queues its fold between the end of the former one and the wake of a wait does, made certain.
+    #[cfg(feature = "failpoints")]
+    pub fn finish_then_queue(&self, fold: QueuedFold) {
+        let mut inner = self.inner.lock().unwrap();
+        self.wait_bound_said.store(false, std::sync::atomic::Ordering::Release);
+        inner.in_flight = true;
+        inner.queued = Some(fold);
+        drop(inner);
+        self.done.notify_all();
     }
 
     /// Claim the single fold slot; false when a fold already runs.
@@ -209,10 +240,15 @@ impl DictionaryFold {
     /// closing a writer waits for, so that a reopen sees the settled parts.
     /// The write is bounded (the updater may be gone): 10 s at most.
     pub fn wait_settled(&self) {
-        self.run_queued_here();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut inner = self.inner.lock().unwrap();
         while inner.in_flight {
+            if let Some(fold) = Self::queued_for_this_wait(&mut inner, false) {
+                drop(inner);
+                run_caught(fold);
+                inner = self.inner.lock().unwrap();
+                continue;
+            }
             inner = self.done.wait(inner).unwrap();
         }
         while inner.persist_pending && std::time::Instant::now() < deadline {
@@ -222,10 +258,15 @@ impl DictionaryFold {
 
     /// `wait_idle`, for `bound` at most: whether no fold runs any more.
     pub fn wait_idle_for(&self, bound: std::time::Duration) -> bool {
-        self.run_queued_here();
         let deadline = std::time::Instant::now() + bound;
         let mut inner = self.inner.lock().unwrap();
         while inner.in_flight {
+            if let Some(fold) = Self::queued_for_this_wait(&mut inner, true) {
+                drop(inner);
+                run_caught(fold);
+                inner = self.inner.lock().unwrap();
+                continue;
+            }
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -238,10 +279,15 @@ impl DictionaryFold {
     /// `wait`, for `bound` at most: `None` when a fold still runs past it, else whether the live dictionary changed
     /// since the last time this returned true (the flag is consumed).
     pub fn wait_for(&self, bound: std::time::Duration) -> Option<bool> {
-        self.run_queued_here();
         let deadline = std::time::Instant::now() + bound;
         let mut inner = self.inner.lock().unwrap();
         while inner.in_flight {
+            if let Some(fold) = Self::queued_for_this_wait(&mut inner, true) {
+                drop(inner);
+                run_caught(fold);
+                inner = self.inner.lock().unwrap();
+                continue;
+            }
             let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
@@ -253,9 +299,14 @@ impl DictionaryFold {
 
     /// Block while a fold runs, and leave the "changed" flag to the searches.
     pub fn wait_idle(&self) {
-        self.run_queued_here();
         let mut inner = self.inner.lock().unwrap();
         while inner.in_flight {
+            if let Some(fold) = Self::queued_for_this_wait(&mut inner, false) {
+                drop(inner);
+                run_caught(fold);
+                inner = self.inner.lock().unwrap();
+                continue;
+            }
             inner = self.done.wait(inner).unwrap();
         }
     }
@@ -263,9 +314,14 @@ impl DictionaryFold {
     /// Block while a fold runs; returns whether the live dictionary changed
     /// since the last time this returned true (the flag is consumed).
     pub fn wait(&self) -> bool {
-        self.run_queued_here();
         let mut inner = self.inner.lock().unwrap();
         while inner.in_flight {
+            if let Some(fold) = Self::queued_for_this_wait(&mut inner, false) {
+                drop(inner);
+                run_caught(fold);
+                inner = self.inner.lock().unwrap();
+                continue;
+            }
             inner = self.done.wait(inner).unwrap();
         }
         std::mem::take(&mut inner.changed)

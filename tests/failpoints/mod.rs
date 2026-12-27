@@ -2122,14 +2122,126 @@ fn every_scheduler_thread_makes_writers_while_their_folds_are_queued(threads: us
     }
 }
 
+/// **The fold queued while a wait sleeps** (27 December 2026, reviewer-5's reading of `a213927`): a wait sleeps while
+/// a fold runs; that fold ends and another commit queues the next one before the wait takes its lock again. A wait
+/// that looked at the queued fold only before its first sleep went back to sleep behind it, on its scheduler thread.
+/// Each index's fold is held running (`begin`); every scheduler thread is held by one task of the test, which makes a
+/// writer for each of its indexes in turn; once they all sleep in their wait, each held fold ends and the next one is
+/// queued under the same lock (`finish_then_queue`), its task let into the queue.
+fn every_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued(threads: usize, per_thread: usize) {
+    use std::sync::{mpsc, Arc, Barrier};
+    use ld_lucivy::actor::scheduler::global_scheduler;
+    use ld_lucivy::actor::Priority;
+    use ld_lucivy::indexer::IndexWriterOptions;
+
+    let writer_options = || IndexWriterOptions::builder()
+        .memory_budget_per_thread(20_000_000)
+        .drop_wait(std::time::Duration::from_millis(100))
+        .build();
+    let indexes: Vec<Vec<Index>> = (0..threads)
+        .map(|_| (0..per_thread).map(|_| {
+            let mut builder = Schema::builder();
+            builder.add_text_field("text", TEXT);
+            let index = dictionary_index(builder.build());
+            assert!(index.dictionary_fold().begin(), "a fold held running on the index");
+            index
+        }).collect())
+        .collect();
+    let barrier = Arc::new(Barrier::new(threads));
+    let (reached, reached_rx) = mpsc::channel();
+    let (done, done_rx) = mpsc::channel();
+    for (t, own) in indexes.iter().enumerate() {
+        let own: Vec<Index> = own.clone();
+        let (barrier, reached, done) = (barrier.clone(), reached.clone(), done.clone());
+        let _ = global_scheduler().submit_task(Priority::Low, move || {
+            barrier.wait();
+            for (i, index) in own.iter().enumerate() {
+                reached.send((t, i)).unwrap();
+                // The wait for the running fold sleeps here, on a scheduler thread.
+                let writer: IndexWriter = index.writer_with_options(writer_options()).unwrap();
+                drop(writer);
+            }
+            done.send(t).unwrap();
+        });
+    }
+    for i in 0..per_thread {
+        for _ in 0..threads {
+            reached_rx.recv().unwrap();
+        }
+        // Every task now sleeps, or is about to, in the wait for the fold of its index `i`.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for own in &indexes {
+            let fold = own[i].dictionary_fold().clone();
+            let ends = fold.clone();
+            fold.finish_then_queue(Box::new(move || ends.finish()));
+            let _ = global_scheduler().submit_task(Priority::High, move || fold.run_queued());
+        }
+    }
+    for _ in 0..threads {
+        done_rx.recv().unwrap();
+    }
+}
+
+/// **A fold that panics in the wait that runs it stays in the fold** (27 December 2026, reviewer-5): a writer made on
+/// a scheduler thread runs the fold queued for its index; that fold panics (`fold_once::panic`). The panic is the
+/// fold's: the writer is made, the slot is free, and the document committed is found.
+#[test]
+fn test_failpoints_a_fold_that_panics_in_the_wait_that_runs_it_stays_in_the_fold() {
+    use std::sync::mpsc;
+    use ld_lucivy::actor::scheduler::global_scheduler;
+    use ld_lucivy::actor::Priority;
+    use ld_lucivy::collector::Count;
+    use ld_lucivy::indexer::IndexWriterOptions;
+    use ld_lucivy::query::ContainsQueryV3;
+
+    let _scenario = fail::FailScenario::setup();
+    let (tx, rx) = mpsc::channel();
+    let _ = global_scheduler().submit_task(Priority::Low, move || {
+        let writer_options = || IndexWriterOptions::builder()
+            .memory_budget_per_thread(20_000_000)
+            .drop_wait(std::time::Duration::from_millis(100))
+            .build();
+        let mut builder = Schema::builder();
+        let text = builder.add_text_field("text", TEXT);
+        let index = dictionary_index(builder.build());
+        let mut writer: IndexWriter = index.writer_with_options(writer_options()).unwrap();
+        writer.add_document(doc!(text => "marshgrebe over the slate weir")).unwrap();
+        fail::cfg("dictionary_commit::hold_fold_task", "return").unwrap();
+        writer.commit().unwrap();
+        fail::remove("dictionary_commit::hold_fold_task");
+        fail::cfg("fold_once::panic", "1*panic").unwrap();
+        // The drop of the writer and the making of the next one: whichever wait runs the fold, its panic stays in it.
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(writer);
+            let writer: IndexWriter = index.writer_with_options(writer_options()).unwrap();
+            drop(writer);
+        }));
+        fail::remove("fold_once::panic");
+        let free = !index.dictionary_fold().in_flight();
+        let found = index.reader().unwrap().searcher()
+            .search(&ContainsQueryV3::new(text, "marshgrebe".to_string()), &Count).unwrap();
+        let _ = tx.send((made.is_ok(), free, found));
+    });
+    let (made, free, found) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the task ends");
+    let _ = ld_lucivy::indexer::release_held_fold_tasks();
+    assert!(made, "the fold's panic stays in the fold: the writer that ran it is made");
+    assert!(free, "the fold slot is free after the panic");
+    assert_eq!(found, 1, "the document committed is found");
+}
+
 const FOLD_WAIT_CHILD: &str = "LUCIVY_TEST_FOLD_WAIT_CHILD";
 
 /// The test `name` run again in a child with `threads` scheduler threads; it must end, well, within 60 s.
 fn fold_waits_in_a_child(name: &str, threads: usize, per_thread: usize) {
+    fold_scenario_in_a_child(name, threads, per_thread, every_scheduler_thread_makes_writers_while_their_folds_are_queued);
+}
+
+/// `scenario` run in a child with `threads` scheduler threads, as the test `name`; it must end, well, within 60 s.
+fn fold_scenario_in_a_child(name: &str, threads: usize, per_thread: usize, scenario: fn(usize, usize)) {
     use std::time::{Duration, Instant};
     if std::env::var(FOLD_WAIT_CHILD).is_ok() {
         let _scenario = fail::FailScenario::setup();
-        every_scheduler_thread_makes_writers_while_their_folds_are_queued(threads, per_thread);
+        scenario(threads, per_thread);
         return;
     }
     let bound = Duration::from_secs(60);
@@ -2149,8 +2261,9 @@ fn fold_waits_in_a_child(name: &str, threads: usize, per_thread: usize) {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "{threads} scheduler thread(s), {per_thread} writer(s) each made while its fold is queued: nothing ended \
-                 within {bound:?} — the waits for the folds kept every thread, and the folds stayed in the queue"
+                "{threads} scheduler thread(s), {per_thread} writer(s) each made while a fold of its index runs or is \
+                 queued: nothing ended within {bound:?} — the waits for the folds kept every thread, and the folds stayed \
+                 in the queue"
             );
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2170,4 +2283,22 @@ fn test_failpoints_four_scheduler_threads_make_four_writers_while_their_folds_ar
 #[test]
 fn test_failpoints_four_scheduler_threads_make_forty_writers_while_their_folds_are_queued() {
     fold_waits_in_a_child("test_failpoints_four_scheduler_threads_make_forty_writers_while_their_folds_are_queued", 4, 10);
+}
+
+#[test]
+fn test_failpoints_one_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued() {
+    fold_scenario_in_a_child("test_failpoints_one_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued", 1, 1,
+        every_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued);
+}
+
+#[test]
+fn test_failpoints_four_scheduler_threads_wait_while_four_folds_end_and_the_next_are_queued() {
+    fold_scenario_in_a_child("test_failpoints_four_scheduler_threads_wait_while_four_folds_end_and_the_next_are_queued", 4, 1,
+        every_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued);
+}
+
+#[test]
+fn test_failpoints_four_scheduler_threads_wait_while_forty_folds_end_and_the_next_are_queued() {
+    fold_scenario_in_a_child("test_failpoints_four_scheduler_threads_wait_while_forty_folds_end_and_the_next_are_queued", 4, 10,
+        every_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued);
 }

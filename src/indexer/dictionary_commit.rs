@@ -258,7 +258,7 @@ pub(crate) fn run_fold(
             Ok(true) => folded = true,
             Ok(false) => break,
             Err(e) => {
-                eprintln!("[dictionary] background fold failed: {e}");
+                eprintln!("[dictionary] background fold of {:?} failed: {e}; its pairs stay pending", index.directory());
                 break;
             }
         }
