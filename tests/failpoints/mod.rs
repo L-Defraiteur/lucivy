@@ -1970,3 +1970,77 @@ fn test_failpoints_an_update_replayed_after_a_refused_commit_commits_in_ram() ->
     let same = index.clone();
     an_update_replayed_after_a_refused_commit_commits(index, move || Ok(same.clone()))
 }
+
+/// The delete file the next delete in the single segment of `meta` will write, for a writer started from the disk that
+/// deletes, adds, then commits. Its opstamps start at the `opstamp` of `meta.json` (`IndexWriter::new`): the delete
+/// takes it, the add the next one, the commit the one after; the commit's `purge_deletes` writes the delete file of the
+/// segment under the commit's opstamp, `<segment>.<opstamp>.del` (`SegmentMeta::relative_path`).
+fn next_delete_file(meta: &ld_lucivy::index::IndexMeta) -> std::path::PathBuf {
+    assert_eq!(meta.segments.len(), 1, "one committed segment");
+    std::path::PathBuf::from(format!("{}.{}.del", meta.segments[0].id().uuid_string(), meta.opstamp + 2))
+}
+
+/// **An index left with an orphan delete file by a former version takes its first delete, without a rebuild**
+/// (27 December 2026). Before the fix, a commit refused after its preparation left `<segment>.<opstamp>.del`, which no
+/// `meta.json` names, and the next delete in that segment at the same opstamp failed on `FileAlreadyExists`, at every
+/// commit. The state that version left is made here without it: a committed index, closed, with a file at the exact
+/// name the next delete in its segment will write. Its bytes are not a delete file: nothing reads them. The former
+/// version refused at `open_write`, before any read; the fixed one removes the file before its write
+/// (`remove_orphan_delete_file`), since no meta names it.
+///
+/// The index reopened takes the update: the commit answers Ok, the new text is found once and the old one never, and
+/// nothing was rebuilt: the committed segment is the same, its document deleted by a delete file of the orphan's name,
+/// the new document in a segment of its own.
+#[test]
+fn test_failpoints_an_index_left_with_an_orphan_delete_file_takes_its_first_delete_without_a_rebuild_in_files() -> ld_lucivy::Result<()> {
+    use std::io::Write;
+    use ld_lucivy::index::SegmentComponent;
+    let _scenario = fail::FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (orphan, planted) = {
+        let index = Index::create_in_dir(dir.path(), keyed_schema())?;
+        let schema = index.schema();
+        let key = schema.get_field("key").unwrap();
+        let text = schema.get_field("text").unwrap();
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+        writer.add_document(doc!(key => "crate-12", text => "saltmarrow under the copper ladle"))?;
+        writer.commit()?;
+        index.dictionary_fold().wait_settled();
+        drop(writer);
+        // What the former version left after a refused commit: a file no meta names, in the managed directory, where
+        // the next delete of the segment writes.
+        let orphan = next_delete_file(&index.load_metas()?);
+        let mut file = index.directory().open_write(&orphan)?;
+        file.write_all(b"not a delete file")?;
+        file.terminate()?;
+        let planted = index.directory().atomic_read(&orphan)?;
+        (orphan, planted)
+    };
+
+    // Closed, then opened by the fixed version.
+    let index = Index::open_in_dir(dir.path())?;
+    let schema = index.schema();
+    let key = schema.get_field("key").unwrap();
+    let text = schema.get_field("text").unwrap();
+    let before = index.searchable_segment_metas()?;
+    assert_eq!(before.len(), 1, "one committed segment at the open");
+    let segment_id = before[0].id();
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+    // No merge after the commit: the segments read are the commit's.
+    writer.set_merge_policy(Box::new(ld_lucivy::indexer::NoMergePolicy));
+    assert!(index.directory().exists(&orphan)?, "the orphan delete file is on the disk when the delete comes");
+    writer.delete_term(Term::from_field_text(key, "crate-12"));
+    writer.add_document(doc!(key => "crate-12", text => "fennickle under the copper ladle"))?;
+    let committed = writer.commit();
+    assert!(committed.is_ok(), "the first commit with a delete commits: {:?}", committed.err());
+    assert_eq!(live_docs_with(&index, text, "fennickle")?, 1, "the new text is found once");
+    assert_eq!(live_docs_with(&index, text, "saltmarrow")?, 0, "the old text is gone");
+
+    let after = index.searchable_segment_metas()?;
+    assert_eq!(after.len(), 2, "no rebuild: the committed segment and the one of the new document");
+    let kept = after.iter().find(|s| s.id() == segment_id).expect("the committed segment is still the same");
+    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (1, 1), "its document is deleted in place, not reindexed");
+    assert_eq!(kept.relative_path(SegmentComponent::Delete), orphan, "its delete file has the orphan's name: the orphan was in its way");
+    assert_ne!(index.directory().atomic_read(&orphan)?, planted, "the file of that name is the commit's own now");
+    Ok(())
+}

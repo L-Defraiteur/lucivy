@@ -943,3 +943,99 @@ fn an_update_replayed_after_a_refused_tagged_commit_commits_in_blobs() {
     });
     let _ = std::fs::remove_dir_all(&path);
 }
+
+/// The delete file the next delete in the single segment of a shard whose meta is `meta` will write, for a writer started
+/// from the disk that deletes, adds, then commits. Its opstamps start at the `opstamp` of the shard's `meta.json`
+/// (`IndexWriter::new`): the delete takes it, the add the next one, the shard's commit the one after; the commit's
+/// `purge_deletes` writes the delete file of the segment under the commit's opstamp, `<segment>.<opstamp>.del`.
+fn next_delete_file(meta: &ld_lucivy::index::IndexMeta) -> std::path::PathBuf {
+    assert_eq!(meta.segments.len(), 1, "one committed segment in the shard");
+    std::path::PathBuf::from(format!("{}.{}.del", meta.segments[0].id().uuid_string(), meta.opstamp + 2))
+}
+
+/// **An index left with an orphan delete file by a former version takes its first delete, without a rebuild**
+/// (27 December 2026). Before the fix, a commit refused after its preparation left `<segment>.<opstamp>.del` in a shard,
+/// which no meta names, and the next delete in that segment at the same opstamp failed on `FileAlreadyExists`, at every
+/// commit. A process makes that state without the former version: a tagged index of one shard, generation 1 committed
+/// with a document, then a file written through the shard's directory at the exact name the next delete in its segment
+/// will write, and it dies. Its bytes are not a delete file: nothing reads them.
+///
+/// The index opened takes the update: the tagged commit answers Ok, the new text is found once and the old one never,
+/// and nothing was rebuilt: the shard's committed segment is the same, its document deleted by a delete file of the
+/// orphan's name, the new document in a segment of its own.
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete(test: &str, path: &Path, open: impl Fn(&Path, bool) -> ShardedHandle) {
+    use ld_lucivy::directory::{Directory, TerminatingWrite};
+    use ld_lucivy::index::SegmentComponent;
+    use std::io::Write;
+    let _scenario = fail::FailScenario::setup();
+    if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_ok() {
+        let index = open(path, true);
+        index.add_document_json(12, &serde_json::json!({ "content": "saltmarrow under the copper ladle" })).unwrap();
+        index.commit_tagged(1).unwrap();
+        index.wait_dictionary_folds();
+        // What the former version left after a refused commit: a file no meta names, in the shard's managed
+        // directory, where the next delete of the segment writes.
+        let shard = &index.shard(0).unwrap().index;
+        let orphan = next_delete_file(&shard.load_metas().unwrap());
+        let mut file = shard.directory().open_write(&orphan).unwrap();
+        file.write_all(b"not a delete file").unwrap();
+        file.terminate().unwrap();
+        // A death: no destructor, no `close`.
+        std::process::abort();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads", "1"])
+        .env("LUCIVY_TEST_REPLAY_CHILD", "1")
+        .status().unwrap();
+    assert!(!child.success(), "the child dies after its commit of generation 1 and the orphan");
+
+    let index = open(path, false);
+    assert_eq!(contains_nodes(&index, "saltmarrow"), vec![12], "opened after the death: generation 1");
+    let shard = &index.shard(0).unwrap().index;
+    let orphan = next_delete_file(&shard.load_metas().unwrap());
+    assert!(shard.directory().exists(&orphan).unwrap(), "the orphan delete file is there when the delete comes");
+    let planted = shard.directory().atomic_read(&orphan).unwrap();
+    let segment_id = shard.searchable_segment_metas().unwrap()[0].id();
+
+    index.delete_by_node_id(12).unwrap();
+    index.add_document_json(12, &serde_json::json!({ "content": "fennickle under the copper ladle" })).unwrap();
+    let committed = index.commit_tagged(2);
+    assert!(committed.is_ok(), "the first commit with a delete commits: {:?}", committed.err());
+    assert_eq!(contains_nodes(&index, "fennickle"), vec![12], "the new text is found once");
+    assert!(contains_nodes(&index, "saltmarrow").is_empty(), "the old text is gone");
+
+    let after = shard.searchable_segment_metas().unwrap();
+    assert_eq!(after.len(), 2, "no rebuild: the committed segment and the one of the new document");
+    let kept = after.iter().find(|s| s.id() == segment_id).expect("the committed segment is still the same");
+    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (1, 1), "its document is deleted in place, not reindexed");
+    assert_eq!(kept.relative_path(SegmentComponent::Delete), orphan, "its delete file has the orphan's name: the orphan was in its way");
+    assert_ne!(shard.directory().atomic_read(&orphan).unwrap(), planted, "the file of that name is the commit's own now");
+}
+
+#[test]
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_files() {
+    const TEST: &str = "an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_files";
+    let path = replay_path("orphan-delete-files");
+    an_index_left_with_an_orphan_delete_file_takes_its_first_delete(TEST, &path, |path, create| {
+        let path = path.to_str().unwrap();
+        if create { ShardedHandle::create(path, &one_shard_config()).unwrap() } else { ShardedHandle::open(path).unwrap() }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_blobs() {
+    use lucivy_core::sharded_handle::BlobShardStorage;
+    const TEST: &str = "an_index_left_with_an_orphan_delete_file_takes_its_first_delete_in_blobs";
+    let path = replay_path("orphan-delete-blobs");
+    an_index_left_with_an_orphan_delete_file_takes_its_first_delete(TEST, &path, |path, create| {
+        let store = std::sync::Arc::new(DirBlobStore(path.join("store")));
+        let storage = Box::new(BlobShardStorage::new(store, "orphan_delete", path.join("cache")));
+        if create {
+            ShardedHandle::create_with_storage(storage, &one_shard_config()).unwrap()
+        } else {
+            ShardedHandle::open_with_storage(storage).unwrap()
+        }
+    });
+    let _ = std::fs::remove_dir_all(&path);
+}
