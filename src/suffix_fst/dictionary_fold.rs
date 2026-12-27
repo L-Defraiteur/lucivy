@@ -161,6 +161,18 @@ impl DictionaryFold {
         }
     }
 
+    /// Test door (`failpoints`): the running fold ends and the next one is queued under one lock — what a commit that
+    /// queues its fold between the end of the former one and the wake of a wait does, made certain.
+    #[cfg(feature = "failpoints")]
+    pub fn finish_then_queue(&self, fold: QueuedFold) {
+        let mut inner = self.inner.lock().unwrap();
+        self.wait_bound_said.store(false, std::sync::atomic::Ordering::Release);
+        inner.in_flight = true;
+        inner.queued = Some(fold);
+        drop(inner);
+        self.done.notify_all();
+    }
+
     /// Claim the single fold slot; false when a fold already runs.
     pub fn begin(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
