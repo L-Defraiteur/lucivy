@@ -2003,6 +2003,9 @@ fn test_failpoints_an_index_left_with_an_orphan_delete_file_takes_its_first_dele
         let text = schema.get_field("text").unwrap();
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
         writer.add_document(doc!(key => "crate-12", text => "saltmarrow under the copper ladle"))?;
+        // A second document that stays: a segment whose every document is deleted leaves the searchable ones, and the
+        // segment kept would then not be seen.
+        writer.add_document(doc!(key => "crate-13", text => "brindleworth beside the copper ladle"))?;
         writer.commit()?;
         index.dictionary_fold().wait_settled();
         drop(writer);
@@ -2038,7 +2041,8 @@ fn test_failpoints_an_index_left_with_an_orphan_delete_file_takes_its_first_dele
     let after = index.searchable_segment_metas()?;
     assert_eq!(after.len(), 2, "no rebuild: the committed segment and the one of the new document");
     let kept = after.iter().find(|s| s.id() == segment_id).expect("the committed segment is still the same");
-    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (1, 1), "its document is deleted in place, not reindexed");
+    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (2, 1), "its document is deleted in place, not reindexed");
+    assert_eq!(live_docs_with(&index, text, "brindleworth")?, 1, "the document that stays is still found");
     assert_eq!(kept.relative_path(SegmentComponent::Delete), orphan, "its delete file has the orphan's name: the orphan was in its way");
     assert_ne!(index.directory().atomic_read(&orphan)?, planted, "the file of that name is the commit's own now");
     Ok(())

@@ -1074,6 +1074,9 @@ fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete(test: &str, p
     if std::env::var("LUCIVY_TEST_REPLAY_CHILD").is_ok() {
         let index = open(path, true);
         index.add_document_json(12, &serde_json::json!({ "content": "saltmarrow under the copper ladle" })).unwrap();
+        // A second document that stays: a segment whose every document is deleted leaves the searchable ones, and the
+        // segment kept would then not be seen.
+        index.add_document_json(13, &serde_json::json!({ "content": "brindleworth beside the copper ladle" })).unwrap();
         index.commit_tagged(1).unwrap();
         index.wait_dictionary_folds();
         // What the former version left after a refused commit: a file no meta names, in the shard's managed
@@ -1110,7 +1113,8 @@ fn an_index_left_with_an_orphan_delete_file_takes_its_first_delete(test: &str, p
     let after = shard.searchable_segment_metas().unwrap();
     assert_eq!(after.len(), 2, "no rebuild: the committed segment and the one of the new document");
     let kept = after.iter().find(|s| s.id() == segment_id).expect("the committed segment is still the same");
-    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (1, 1), "its document is deleted in place, not reindexed");
+    assert_eq!((kept.max_doc(), kept.num_deleted_docs()), (2, 1), "its document is deleted in place, not reindexed");
+    assert_eq!(contains_nodes(&index, "brindleworth"), vec![13], "the document that stays is still found");
     assert_eq!(kept.relative_path(SegmentComponent::Delete), orphan, "its delete file has the orphan's name: the orphan was in its way");
     assert_ne!(shard.directory().atomic_read(&orphan).unwrap(), planted, "the file of that name is the commit's own now");
 }
