@@ -404,6 +404,8 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
 
     assert!(fold.begin(), "the fold slot is free");
     let (reached, release) = hold_at("commit::after_fold_new_texts");
+    // The clock of the two moments, made before the scope its threads borrow it in.
+    let start = std::time::Instant::now();
     std::thread::scope(|s| {
         let commit = s.spawn(|| {
             index.add_document_json(2, &serde_json::json!({ "content": "wickerlume by the sluice gate" })).unwrap();
@@ -415,7 +417,6 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
         // middle. The commit is let go after two seconds; the search must end after it, with the word of before.
         // The two moments that make the witness worth anything: the search starts while the commit is held, and ends
         // after the commit is let go (a search started late would pass and prove nothing).
-        let start = std::time::Instant::now();
         let search = s.spawn(|| {
             let started = start.elapsed();
             let found = contains_nodes(&index, "heron");
@@ -470,6 +471,8 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
     fold.finish();
 
     let (reached, release) = hold_at("fold_once::before_swap");
+    // The clock of the two moments, made before the scope its threads borrow it in.
+    let start = std::time::Instant::now();
     std::thread::scope(|s| {
         let commit = s.spawn(|| {
             index.add_document_json(2, &serde_json::json!({ "content": "tidewhistle at the harbour mouth" })).unwrap();
@@ -478,7 +481,6 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
         reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit's fold reached the door");
         // As above: the search on its own thread waits for the commit (lucivy 4.6.9), let go after two seconds.
         // The two moments, as above.
-        let start = std::time::Instant::now();
         let search = s.spawn(|| {
             let started = start.elapsed();
             let found = contains_nodes(&index, "brackenhollow");
