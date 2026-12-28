@@ -14,7 +14,7 @@ use std::sync::{Condvar, Mutex};
 /// A fold claimed and not started yet (`DictionaryFold::begin_queued`).
 type QueuedFold = Box<dyn FnOnce() + Send>;
 
-/// Run a queued fold; its panic stays in it (27 December 2026, reviewer-5): it is said, and the wait or the task that
+/// Run a queued fold; its panic stays in it (27 December 2026, on review): it is said, and the wait or the task that
 /// ran it goes on. Its slot is already free: the fold's `FoldSlot` released it while unwinding.
 fn run_caught(fold: QueuedFold) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fold)) {
@@ -165,7 +165,7 @@ impl DictionaryFold {
 
     /// **The fold this wait runs itself, taken under the lock it sleeps on** (27 December 2026): looked at before each
     /// sleep, so that a fold queued while the wait slept — the former one ended, another commit queued the next before
-    /// the wait took its lock again — is never left behind it (reviewer-5's reading of `a213927`). Taken on a thread
+    /// the wait took its lock again — is never left behind it (found on review of `a213927`). Taken on a thread
     /// that must not sleep while the fold sits in the queue: a scheduler thread, or the only thread of a
     /// single-threaded scheduler. A `bounded` wait (a search's, a dropped writer's) takes it on the only thread of a
     /// single-threaded scheduler alone: elsewhere its bound holds, and past it the wait gives up, as before.
