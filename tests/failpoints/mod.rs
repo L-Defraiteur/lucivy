@@ -1964,7 +1964,7 @@ fn every_scheduler_thread_makes_writers_while_their_folds_are_queued(threads: us
     }
 }
 
-/// **The fold queued while a wait sleeps** (27 December 2026, reviewer-5's reading of `a213927`): a wait sleeps while
+/// **The fold queued while a wait sleeps** (27 December 2026, found on review of `a213927`): a wait sleeps while
 /// a fold runs; that fold ends and another commit queues the next one before the wait takes its lock again. A wait
 /// that looked at the queued fold only before its first sleep went back to sleep behind it, on its scheduler thread.
 /// Each index's fold is held running (`begin`); every scheduler thread is held by one task of the test, which makes a
@@ -2024,7 +2024,7 @@ fn every_scheduler_thread_waits_while_a_fold_ends_and_the_next_is_queued(threads
     }
 }
 
-/// **A fold that panics in the wait that runs it stays in the fold** (27 December 2026, reviewer-5): a writer made on
+/// **A fold that panics in the wait that runs it stays in the fold** (27 December 2026, on review): a writer made on
 /// a scheduler thread runs the fold queued for its index; that fold panics (`fold_once::panic`). The panic is the
 /// fold's: the writer is made, the slot is free, and the document committed is found.
 #[test]
