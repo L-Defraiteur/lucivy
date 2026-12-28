@@ -887,3 +887,38 @@ fn a_search_finds_every_document_when_nothing_happens_between_its_preparation_an
         assert_eq!(found, Ok(expected), "{layout:?}: nothing at the door, every document found");
     }
 }
+
+/// **A search says the commit it could not make** (28 December 2026). A search takes its views once, at its start, and
+/// first commits every shard that holds writes not yet committed, so that its views hold every document added before
+/// it (`search_views`, and the `flush` node of the search DAG). Both dropped the answer of that commit: a commit
+/// refused there (`save_metas`) left the search to run on the view of before, without the document just added, and
+/// say nothing. The search now answers the refusal, naming the shard; the next search, the door closed, finds the
+/// document.
+#[test]
+fn a_search_whose_commit_of_the_writes_before_it_is_refused_says_so() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-commit-refused");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }],
+        "shards": 1
+    }))
+    .unwrap();
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a gannet above the breakwater" })).unwrap();
+    index.commit().unwrap();
+    index.add_document_json(2, &serde_json::json!({ "content": "a kittiwake above the breakwater" })).unwrap();
+
+    let q: lucivy_core::query::QueryConfig =
+        serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "kittiwake" })).unwrap();
+    fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
+    let refused = index.search(&q, 10, None);
+    fail::remove("save_metas");
+    match &refused {
+        Err(e) => assert!(e.contains("shard_0"), "the refusal names the shard: {e}"),
+        Ok(results) => panic!(
+            "the search ran without the document added before it, and said nothing: {} result(s)",
+            results.len()
+        ),
+    }
+    assert_eq!(contains_nodes(&index, "kittiwake"), vec![2], "the next search, the door closed, finds the document");
+}
