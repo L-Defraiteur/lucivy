@@ -4,6 +4,15 @@
 
 Version 4.6.3 — the lucivy engine of the same number (SFX v3 suffix index, the shared dictionary by default).
 
+### What's new in 4.6.9
+
+- **Commits of several indexes at once no longer freeze the process.** With as many commits waiting at once as
+  scheduler threads, nothing ran any more; the waits now do the work they wait for.
+- **A delete file left by a refused commit no longer stops the next commits** of that index, even after a reopen.
+- **A search is prepared and run in one view of each shard**: a merge in between no longer drops documents, and
+  `disjunction_max` queries find the documents of every shard.
+- Nothing to change in an index, and the form does not change.
+
 ### What's new in 4.6.8
 
 - **A search's results are read in the view they were found in.** If a commit, a merge or another search reloaded

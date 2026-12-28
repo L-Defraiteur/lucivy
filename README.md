@@ -35,6 +35,15 @@ tab. The second half is typed by hand — `index postgres`, then `--strict
 "heap_insert"`, `"CREATE INDEX CONCURRENTLY"` (27 hits, 11 ms), `--fuzzy 1
 "vaccum"` (17 ms) and `--regex "ExecInit[A-Z][a-zA-Z]+\("` (20 ms).*
 
+### What's new in 4.6.9
+
+- **Commits of several indexes at once no longer freeze the process.** With as many commits waiting at once as
+  scheduler threads, nothing ran any more; the waits now do the work they wait for.
+- **A delete file left by a refused commit no longer stops the next commits** of that index, even after a reopen.
+- **A search is prepared and run in one view of each shard**: a merge in between no longer drops documents, and
+  `disjunction_max` queries find the documents of every shard.
+- Nothing to change in an index, and the form does not change.
+
 ### What's new in 4.6.8
 
 - **A search's results are read in the view they were found in.** If a commit, a merge or another search reloaded

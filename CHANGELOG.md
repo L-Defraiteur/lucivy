@@ -1,3 +1,33 @@
+Lucivy 4.6.9 — 28 December 2026
+===============================
+
+- **Fix: commits of several indexes at once could freeze the whole process.** A commit of an index with a shared
+  dictionary queues the fold of that dictionary as a task of the scheduler. A writer made on a scheduler thread — the
+  commit of a lazy writer, a writer rebuilt after a revert or a delta — waited for that fold and kept its thread while
+  the fold sat in the queue: as many such writers at once as scheduler threads, and nothing ran any more, whatever
+  the number of threads (`LUCIVY_SCHEDULER_THREADS` only moved the threshold). Now a wait on a scheduler thread runs
+  the queued fold of its own index itself, and looks for it again before each sleep; a bounded wait keeps its bound.
+  A fold's panic stays in the fold: it is logged, its pairs stay pending, and the wait goes on. Witnesses with one,
+  four and four threads for forty writers, frozen before, green now.
+- **Fix: a delete file left by a refused commit no longer stops the next commits.** A commit refused after its
+  preparation could leave `<segment>.<opstamp>.del`, which no meta names; the next delete in that segment, at the
+  same opstamp, failed on `FileAlreadyExists` at every commit, even after a reopen. The write now removes such a file
+  first, never one the live `meta.json` or a kept tagged generation names. An index already in that state takes its
+  next delete without a rebuild.
+- **Fix: a search is prepared and run in one view of each shard.** A merge between the preparation of a search and its
+  run replaced prepared segments by one the search did not know, and its documents were dropped without an error.
+  The view is now taken once per shard at the start of the search, and everything the search reads uses it. A
+  prepared query that meets a segment its preparation never saw now answers an error naming it, never an empty
+  result.
+- **Fix: `DisjunctionMaxQuery`, `BoostQuery` and `ConstScoreQuery` hand their preparation down to the queries they
+  wrap.** Over several shards, a `contains`, fuzzy or regex query inside a `disjunction_max` was prepared on the first
+  shard alone, and the other shards answered an error. `BoostQuery` and `ConstScoreQuery` had the same defect for Rust
+  code that prepares them by hand over the segments of several indexes.
+- **Known, not new**: a fold that failed resumes only at the next commit that brings new texts; ticket
+  `docs/tickets/2026-12-27-un-pli-rate-ne-reprend-qu-au-prochain-commit-qui-apporte-des-textes.md`.
+- **The form of an index does not change**: an index written by 4.6.8 opens as it is, and 4.6.8 opens what 4.6.9
+  writes.
+
 Lucivy 4.6.8 — 25 December 2026
 ===============================
 
