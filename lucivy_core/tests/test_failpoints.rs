@@ -334,6 +334,7 @@ fn hold_at(name: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mps
 }
 
 /// A channel told, once, when a thread passes the door `name` (which never holds it).
+#[allow(dead_code)]
 fn signal_at(name: &'static str) -> std::sync::mpsc::Receiver<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -384,7 +385,8 @@ fn contains_nodes(index: &ShardedHandle, word: &str) -> Vec<u64> {
 /// `searchable_segment_metas`, `Index::load_metas`), and so refreshes the dictionary of the shard's `Index` — the
 /// one the commit then writes. The door `commit::after_fold_new_texts` holds the commit (a fold already running: the
 /// slot is held) while a search runs on the same handle; after the commit and a reopen, the word of the commit is
-/// found.
+/// found. Since lucivy 4.6.9 the search first commits the writes added before it and so waits for the held commit: it
+/// no longer reads meta.json in the commit's middle, and the witness requires it to end after the commit instead.
 #[test]
 fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
     let _scenario = fail::FailScenario::setup();
@@ -402,27 +404,22 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
 
     assert!(fold.begin(), "the fold slot is free");
     let (reached, release) = hold_at("commit::after_fold_new_texts");
-    let refreshed = signal_at("Index::load_metas#after_dictionary");
     std::thread::scope(|s| {
         let commit = s.spawn(|| {
             index.add_document_json(2, &serde_json::json!({ "content": "wickerlume by the sluice gate" })).unwrap();
             index.commit()
         });
         reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit reached the door");
-        // The search runs on its own thread: past its read of meta.json (`residency`), it waits for the shard's actor,
-        // which the held commit occupies. The commit is let go as soon as the search refreshed its dictionary.
+        // The search runs on its own thread. Since lucivy 4.6.9 a search first commits the writes added before it
+        // (`search_views`): it waits for the held commit, and reads meta.json once that commit is done, never in its
+        // middle. The commit is let go after two seconds; the search must end after it, with the word of before.
         let search = s.spawn(|| contains_nodes(&index, "heron"));
-        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
-        if timed_out {
-            eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
-            // Let everything end, then fail: the slot this witness holds goes, so that a search waiting for it ends.
-            fold.finish();
-        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
-        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
         let during = search.join().unwrap();
         eprintln!("a search during the held commit: {during:?}");
+        assert_eq!(during, vec![1], "the search during the held commit ends after it, with the word of before");
     });
     fail::remove("Index::load_metas#after_dictionary");
     fail::remove("commit::after_fold_new_texts");
@@ -462,24 +459,20 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
     fold.finish();
 
     let (reached, release) = hold_at("fold_once::before_swap");
-    let refreshed = signal_at("Index::load_metas#after_dictionary");
     std::thread::scope(|s| {
         let commit = s.spawn(|| {
             index.add_document_json(2, &serde_json::json!({ "content": "tidewhistle at the harbour mouth" })).unwrap();
             index.commit()
         });
         reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit's fold reached the door");
-        // As above: the search on its own thread, the commit let go once the search refreshed its dictionary.
+        // As above: the search on its own thread waits for the commit (lucivy 4.6.9), let go after two seconds.
         let search = s.spawn(|| contains_nodes(&index, "brackenhollow"));
-        let timed_out = refreshed.recv_timeout(std::time::Duration::from_secs(30)).is_err();
-        if timed_out {
-            eprintln!("the search did not refresh its dictionary within 30 s: {}", wait_graph());
-        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
         let during = search.join().unwrap();
         eprintln!("a search during the commit's fold: {during:?}");
-        assert!(!timed_out, "the search did not refresh its dictionary within 30 s");
+        assert_eq!(during, vec![1], "the search during the commit's fold ends after it, with the word of before");
     });
     fail::remove("Index::load_metas#after_dictionary");
     fail::remove("fold_once::before_swap");
