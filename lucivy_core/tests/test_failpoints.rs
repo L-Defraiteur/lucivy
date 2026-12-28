@@ -413,11 +413,22 @@ fn a_search_while_a_commit_is_between_its_swap_and_its_meta_loses_no_word() {
         // The search runs on its own thread. Since lucivy 4.6.9 a search first commits the writes added before it
         // (`search_views`): it waits for the held commit, and reads meta.json once that commit is done, never in its
         // middle. The commit is let go after two seconds; the search must end after it, with the word of before.
-        let search = s.spawn(|| contains_nodes(&index, "heron"));
+        // The two moments that make the witness worth anything: the search starts while the commit is held, and ends
+        // after the commit is let go (a search started late would pass and prove nothing).
+        let start = std::time::Instant::now();
+        let search = s.spawn(|| {
+            let started = start.elapsed();
+            let found = contains_nodes(&index, "heron");
+            (started, start.elapsed(), found)
+        });
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let let_go = start.elapsed();
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
-        let during = search.join().unwrap();
+        let (started, ended, during) = search.join().unwrap();
+        eprintln!("the search started at {started:?}, the commit was let go at {let_go:?}, the search ended at {ended:?}");
+        assert!(started < let_go, "the search started while the commit was held");
+        assert!(ended >= let_go, "the search ended after the commit was let go: it waited for it");
         eprintln!("a search during the held commit: {during:?}");
         assert_eq!(during, vec![1], "the search during the held commit ends after it, with the word of before");
     });
@@ -466,11 +477,21 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
         });
         reached.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| wait_graph()).expect("the commit's fold reached the door");
         // As above: the search on its own thread waits for the commit (lucivy 4.6.9), let go after two seconds.
-        let search = s.spawn(|| contains_nodes(&index, "brackenhollow"));
+        // The two moments, as above.
+        let start = std::time::Instant::now();
+        let search = s.spawn(|| {
+            let started = start.elapsed();
+            let found = contains_nodes(&index, "brackenhollow");
+            (started, start.elapsed(), found)
+        });
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let let_go = start.elapsed();
         release.send(()).unwrap();
         commit.join().unwrap().unwrap();
-        let during = search.join().unwrap();
+        let (started, ended, during) = search.join().unwrap();
+        eprintln!("the search started at {started:?}, the commit was let go at {let_go:?}, the search ended at {ended:?}");
+        assert!(started < let_go, "the search started while the commit's fold was held");
+        assert!(ended >= let_go, "the search ended after the commit's fold was let go: it waited for it");
         eprintln!("a search during the commit's fold: {during:?}");
         assert_eq!(during, vec![1], "the search during the commit's fold ends after it, with the word of before");
     });
