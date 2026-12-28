@@ -910,7 +910,9 @@ fn a_search_whose_commit_of_the_writes_before_it_is_refused_says_so() {
 
     let q: lucivy_core::query::QueryConfig =
         serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "kittiwake" })).unwrap();
-    fail::cfg("save_metas", "1*return(refused_by_the_test)").unwrap();
+    // Every `save_metas` refused while this search runs, not the first one only: a merge or a commit another witness
+    // left running could take a single refusal before the search's commit.
+    fail::cfg("save_metas", "return(refused_by_the_test)").unwrap();
     let refused = index.search(&q, 10, None);
     fail::remove("save_metas");
     match &refused {
