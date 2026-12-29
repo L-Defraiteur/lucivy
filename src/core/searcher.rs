@@ -85,8 +85,23 @@ impl Searcher {
     ///
     /// The searcher uses the segment ordinal to route the
     /// request to the right `Segment`.
+    ///
+    /// An address of another searcher (a segment number past this one's list)
+    /// is an error, not a panic: a `DocAddress` means something only in the
+    /// searcher that found it.
     pub fn doc<D: DocumentDeserialize>(&self, doc_address: DocAddress) -> crate::Result<D> {
-        let store_reader = &self.inner.store_readers[doc_address.segment_ord as usize];
+        let store_reader = self
+            .inner
+            .store_readers
+            .get(doc_address.segment_ord as usize)
+            .ok_or_else(|| {
+                crate::LucivyError::InvalidArgument(format!(
+                    "{doc_address:?}: segment {} is not in this searcher ({} segments); an address is read in the \
+                     searcher that found it",
+                    doc_address.segment_ord,
+                    self.inner.store_readers.len()
+                ))
+            })?;
         store_reader.get(doc_address.doc_id)
     }
 

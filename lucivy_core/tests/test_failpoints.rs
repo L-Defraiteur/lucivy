@@ -3,6 +3,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "common/views.rs"]
+mod views;
 
 use lucivy_core::maintenance::MaintenanceRequest;
 use lucivy_core::query::SchemaConfig;
@@ -495,88 +497,8 @@ fn a_search_while_a_large_commit_folds_in_the_commit_loses_no_word() {
     reopened.close().unwrap();
 }
 
-/// **Searches and commits together for a minute, no door, lose no word and never freeze** (24 December 2026). The
-/// rule of the writer takes `lock_meta` at every reload, and every search reloads through `residency`: a search must
-/// never hold it while it waits for a shard's actor, nor a commit while it waits for a search. Three threads search
-/// in a loop while a writer commits in a loop, folding in the commit (`LUCIVY_DICT_MAX_PENDING=2`); the whole ends
-/// within its bound, and every word written is found after a reopen. `LUCIVY_STRESS_SECS` changes the minute.
-#[test]
-fn searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let _scenario = fail::FailScenario::setup();
-    allow_stacks();
-    std::env::set_var("LUCIVY_DICT_MAX_PENDING", "2");
-    let secs: u64 = std::env::var("LUCIVY_STRESS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
-    let dir = common::scratch("searches-and-commits");
-    let path = dir.path().to_str().unwrap().to_string();
-    let config: SchemaConfig = serde_json::from_value(serde_json::json!({ "fields": [{ "name": "content", "type": "text" }], "shards": 2 })).unwrap();
-    let index = ShardedHandle::create(&path, &config).unwrap();
-    // An invented word per document: four letters of a counter between two fixed syllables, none inside another.
-    let word = |n: u64| -> String {
-        let mut letters = String::new();
-        let mut k = n;
-        for _ in 0..4 { letters.insert(0, (b'a' + (k % 26) as u8) as char); k /= 26; }
-        format!("tor{letters}vin")
-    };
-    let stop = AtomicBool::new(false);
-    let written = AtomicUsize::new(0);
-    let (commits, searches) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
-    std::thread::scope(|s| {
-        let done = done_tx.clone();
-        let (index, stop, written, commits, word) = (&index, &stop, &written, &commits, &word);
-        s.spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(Ordering::SeqCst) {
-                for _ in 0..5 {
-                    index.add_document_json(n, &serde_json::json!({ "content": format!("{} near the old weir", word(n)) })).unwrap();
-                    n += 1;
-                }
-                index.commit().unwrap();
-                written.store(n as usize, Ordering::SeqCst);
-                commits.fetch_add(1, Ordering::SeqCst);
-            }
-            let _ = done.send("writer");
-        });
-        for t in 0..3 {
-            let done = done_tx.clone();
-            let (index, stop, written, searches) = (index, stop, written, &searches);
-            s.spawn(move || {
-                let mut k = t as u64;
-                while !stop.load(Ordering::SeqCst) {
-                    let n = written.load(Ordering::SeqCst) as u64;
-                    if n > 0 {
-                        let _ = contains_nodes(index, &word(k % n));
-                        searches.fetch_add(1, Ordering::SeqCst);
-                        k += 7;
-                    }
-                }
-                let _ = done.send("searcher");
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_secs(secs));
-        stop.store(true, Ordering::SeqCst);
-        for _ in 0..4 {
-            if done_rx.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
-                // A panic here would wait for the frozen threads at the end of the scope: say who waits on whom, stop.
-                eprintln!("searches and commits did not end within 30 s of the stop: {}", wait_graph());
-                std::process::abort();
-            }
-        }
-    });
-    std::env::remove_var("LUCIVY_DICT_MAX_PENDING");
-    let total = written.load(Ordering::SeqCst) as u64;
-    index.close().unwrap();
-    let reopened = ShardedHandle::open(&path).unwrap();
-    let lost: Vec<u64> = (0..total).filter(|&n| contains_nodes(&reopened, &word(n)) != vec![n]).collect();
-    let lost_chunks = lost_ids(&reopened);
-    eprintln!("{} commits, {} searches in {secs} s; {total} words written, {} not found after a reopen{}; {lost_chunks} id(s) cited without a text",
-        commits.load(Ordering::SeqCst), searches.load(Ordering::SeqCst), lost.len(),
-        if lost.is_empty() { String::new() } else { format!(", e.g. {:?}", &lost[..lost.len().min(5)]) });
-    assert!(lost.is_empty(), "every word written is found after a reopen");
-    assert_eq!(lost_chunks, 0, "and no id, a chunk included, is cited without a text");
-    reopened.close().unwrap();
-}
+// The load witness `searches_and_commits_together_for_a_minute_lose_no_word_and_never_freeze` is in
+// `test_searches_and_commits_together.rs` since 25 December 2026, in a file the earlier 4.6 lines can take as it is.
 
 /// **A delta applied while a reader of the same handle reloads ends with the dictionary of the delta** (24 December
 /// 2026, the same class as a revert). It guards the final state only, and cannot be red: without the meta lock the
@@ -791,4 +713,214 @@ fn a_search_waits_for_a_fold_at_most_its_bound_then_answers_the_same_documents()
     assert_eq!(before, vec![2, 3], "past its bound, the search finds the documents of the pending pair");
     assert_eq!(before, after, "the same documents as after the fold");
     index.close().unwrap();
+}
+
+/// **A search result is read in the view it was found in, even when the reader reloads inside the call that reads
+/// it** (24 December 2026, ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`). The door
+/// `ShardedHandle::before_resolving_results` opens at the start of every resolution; there, once, every segment of
+/// the index is merged into one (`compact`, which reloads the reader), as a commit or another search's reload would
+/// between a search and its reads. Before the fix, a result read in the view of the moment panicked on its segment
+/// number or named another document, at every run; after, every resolution reads the documents it found, with their
+/// highlights.
+#[test]
+fn a_result_is_read_in_its_own_view_when_the_reader_reloads_at_the_door() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use views::{Layout, Resolver};
+    const DOOR: &str = "ShardedHandle::before_resolving_results";
+    let _scenario = fail::FailScenario::setup();
+
+    let at_the_door = |layout: Layout, resolver: Resolver| -> Result<(), String> {
+        let dir = common::scratch("result-view-door");
+        let (index, query, expected) = views::build(dir.path().to_str().unwrap(), layout);
+        let index = Arc::new(index);
+        let arm = || {
+            let index = Arc::clone(&index);
+            let once = AtomicBool::new(false);
+            fail::cfg_callback(DOOR, move || {
+                if !once.swap(true, Ordering::SeqCst) {
+                    index.compact(1_000_000).expect("the merge at the door");
+                }
+            })
+            .unwrap();
+        };
+        let outcome = views::judge(&expected, || match resolver {
+            Resolver::SearchWithDocs => {
+                arm();
+                let hits = index.search_with_docs(&query, 100)?;
+                hits.iter()
+                    .map(|h| match h.highlights.get("content") {
+                        Some(spans) if !spans.is_empty() => Ok(views::stored_text(&index, &h.doc)),
+                        _ => Err(format!("no highlight for {:?}", views::stored_text(&index, &h.doc))),
+                    })
+                    .collect()
+            }
+            _ => {
+                let results = index.search(&query, 100, None)?;
+                arm();
+                views::resolve(&index, resolver, &results)
+            }
+        });
+        // The callback holds a clone of the index: removed before the close.
+        fail::remove(DOOR);
+        index.close().unwrap();
+        outcome
+    };
+
+    let mut wrong = Vec::new();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        for resolver in [Resolver::NodeIds, Resolver::FetchDocs, Resolver::SearchWithDocs] {
+            let outcome = at_the_door(layout, resolver);
+            eprintln!("{layout:?} / {resolver:?}: {}", outcome.as_ref().err().map(String::as_str).unwrap_or("right"));
+            if let Err(e) = outcome {
+                wrong.push(format!("{layout:?} / {resolver:?}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "every result is read in the view it was found in:\n{}", wrong.join("\n"));
+}
+
+/// The door between the preparation of a search and its run on the shards.
+const BETWEEN_PREPARING_AND_RUNNING: &str = "ShardedHandle::between_preparing_and_running_a_search";
+
+/// One search of `layout`'s query with the door between its preparation and its run armed: with `merge`, every segment
+/// is merged into one there, once (`compact`, on a thread of its own as a writer would, which reloads the reader);
+/// without, the door is only passed. Says whether the door was passed, what the search found (sorted node ids) or
+/// the error it gave, the node ids expected, and whether the shard's segments after the search differ from those of the
+/// view the search began in (a merge at the door did happen: without it the witness proves nothing).
+fn search_with_the_door_between_preparing_and_running(
+    layout: views::Layout,
+    merge: bool,
+) -> (bool, Result<Vec<u64>, String>, Vec<u64>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let dir = common::scratch("prepared-and-run");
+    let (index, query, expected) = views::build(dir.path().to_str().unwrap(), layout);
+    let segment_ids = |index: &lucivy_core::sharded_handle::ShardedHandle| -> Vec<ld_lucivy::index::SegmentId> {
+        let mut ids: Vec<_> =
+            index.shard(0).unwrap().reader.searcher().segment_readers().iter().map(|s| s.segment_id()).collect();
+        ids.sort();
+        ids
+    };
+    let segments_before = segment_ids(&index);
+    let index = Arc::new(index);
+    let passed = Arc::new(AtomicBool::new(false));
+    {
+        let (index, passed) = (Arc::clone(&index), Arc::clone(&passed));
+        fail::cfg_callback(BETWEEN_PREPARING_AND_RUNNING, move || {
+            if passed.swap(true, Ordering::SeqCst) || !merge {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let index = Arc::clone(&index);
+            std::thread::spawn(move || {
+                let _ = tx.send(index.compact(1_000_000));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(merged) => {
+                    merged.expect("the merge at the door");
+                }
+                Err(_) => panic!("the merge at the door did not end within 60 s; {}", wait_graph()),
+            }
+        })
+        .unwrap();
+    }
+    let found = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u64>, String> {
+        let results = index.search(&query, 100, None)?;
+        index.node_ids_of(&results)
+    })) {
+        Err(panic) => Err(format!("panicked: {}", views::panic_message(panic))),
+        Ok(Err(e)) => Err(format!("error: {e}")),
+        Ok(Ok(mut ids)) => {
+            ids.sort();
+            Ok(ids)
+        }
+    };
+    // The callback holds a clone of the index: removed before the close.
+    fail::remove(BETWEEN_PREPARING_AND_RUNNING);
+    let segments_after = segment_ids(&*index);
+    if merge {
+        eprintln!(
+            "{layout:?}: segments {segments_before:?} before the search, {segments_after:?} after the merge at the door"
+        );
+    }
+    index.close().unwrap();
+    (passed.load(Ordering::SeqCst), found, expected, segments_after != segments_before)
+}
+
+/// **A search is run in the view it was prepared in, even when a merge reloads the reader between the two** (25
+/// December 2026, ticket `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`, the section on the
+/// preparation). The preparation of a search caches its prescan per segment; the run then took the shard's view of the
+/// moment. The door `ShardedHandle::between_preparing_and_running_a_search` opens after the weight is compiled and
+/// before the shards run it; there, once, every segment is merged into one, which replaces them by a segment the
+/// preparation never saw. Before the fix, the run found nothing in it and the search answered fewer documents, or none,
+/// without an error, at every run; after, every document the index held when the search began.
+#[test]
+fn a_search_is_run_in_the_view_it_was_prepared_in_when_a_merge_reloads_the_reader_at_the_door() {
+    use views::Layout;
+    let _scenario = fail::FailScenario::setup();
+    let mut wrong = Vec::new();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        let (passed, found, expected, merged) = search_with_the_door_between_preparing_and_running(layout, true);
+        eprintln!("{layout:?}, a merge at the door: found {found:?}, expected {expected:?}");
+        assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        assert!(merged, "{layout:?}: the merge at the door replaced the segments of the view the search began in");
+        match found {
+            Ok(ids) if ids == expected => {}
+            Ok(ids) => wrong.push(format!("{layout:?}: found {ids:?} without an error, expected {expected:?}")),
+            Err(e) => wrong.push(format!("{layout:?}: {e}, expected {expected:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "a search finds every document of the view it was prepared in:\n{}", wrong.join("\n"));
+}
+
+/// **The contrary: with nothing done at the door, the same searches find every document** (25 December 2026), so that
+/// the witness above is red because of the merge at the door, never by chance, and its door is on the path of a search.
+#[test]
+fn a_search_finds_every_document_when_nothing_happens_between_its_preparation_and_its_run() {
+    use views::Layout;
+    let _scenario = fail::FailScenario::setup();
+    for layout in [Layout::Spread, Layout::Shifted] {
+        let (passed, found, expected, merged) = search_with_the_door_between_preparing_and_running(layout, false);
+        assert!(passed, "{layout:?}: the search passes the door between its preparation and its run");
+        assert!(!merged, "{layout:?}: nothing at the door, the segments are those of the view the search began in");
+        assert_eq!(found, Ok(expected), "{layout:?}: nothing at the door, every document found");
+    }
+}
+
+/// **A search says the commit it could not make** (28 December 2026). A search takes its views once, at its start, and
+/// first commits every shard that holds writes not yet committed, so that its views hold every document added before
+/// it (`search_views`, and the `flush` node of the search DAG). Both dropped the answer of that commit: a commit
+/// refused there (`save_metas`) left the search to run on the view of before, without the document just added, and
+/// say nothing. The search now answers the refusal, naming the shard; the next search, the door closed, finds the
+/// document.
+#[test]
+fn a_search_whose_commit_of_the_writes_before_it_is_refused_says_so() {
+    let _scenario = fail::FailScenario::setup();
+    let dir = common::scratch("search-commit-refused");
+    let config: SchemaConfig = serde_json::from_value(serde_json::json!({
+        "fields": [{ "name": "content", "type": "text" }],
+        "shards": 1
+    }))
+    .unwrap();
+    let index = ShardedHandle::create(dir.path().to_str().unwrap(), &config).unwrap();
+    index.add_document_json(1, &serde_json::json!({ "content": "a gannet above the breakwater" })).unwrap();
+    index.commit().unwrap();
+    index.add_document_json(2, &serde_json::json!({ "content": "a kittiwake above the breakwater" })).unwrap();
+
+    let q: lucivy_core::query::QueryConfig =
+        serde_json::from_value(serde_json::json!({ "type": "contains", "field": "content", "value": "kittiwake" })).unwrap();
+    // Every `save_metas` refused while this search runs, not the first one only: a merge or a commit another witness
+    // left running could take a single refusal before the search's commit.
+    fail::cfg("save_metas", "return(refused_by_the_test)").unwrap();
+    let refused = index.search(&q, 10, None);
+    fail::remove("save_metas");
+    match &refused {
+        Err(e) => assert!(e.contains("shard_0"), "the refusal names the shard: {e}"),
+        Ok(results) => panic!(
+            "the search ran without the document added before it, and said nothing: {} result(s)",
+            results.len()
+        ),
+    }
+    assert_eq!(contains_nodes(&index, "kittiwake"), vec![2], "the next search, the door closed, finds the document");
 }

@@ -166,10 +166,31 @@ impl Weight for SfxWeight {
             return self.build_scorer(reader, boost, cached.doc_tf.clone(), &cached.coverage);
         }
 
-        // No cache hit — prescan should have populated this. Return empty.
+        // No cache hit — prescan should have populated this.
         if crate::diag::is_verbose() {
             eprintln!("[sfx_weight] cache miss for segment {:?} key {:?} ({} cached)",
                 segment_id, self.cache_key, self.prescan_cache.len());
+        }
+        // A v3 prescan records every segment that has a suffix file for the field, a segment without a hit included.
+        // So a weight that was prepared (its cache holds something) and misses a v3 segment was prepared in another
+        // view of the index than the one it runs in: a merge or a commit between the two brought a segment its
+        // preparation never saw. An empty scorer here dropped that segment's documents without a word (ticket
+        // `2026-12-24-un-resultat-se-lit-dans-une-autre-vue-que-la-sienne`, the section on the preparation): it is an
+        // error that says so. A v2 segment without a hit is not recorded by its prescan, and a weight built without
+        // any prescan has an empty cache: both still score nothing here, as before.
+        let unprepared_v3 = !self.prescan_cache.is_empty()
+            && reader
+                .sfx_file(self.raw_field)
+                .and_then(crate::suffix_fst::section_file::detect_sfx_version_of)
+                == Some(3);
+        if unprepared_v3 {
+            return Err(crate::LucivyError::InternalError(format!(
+                "a segment not prepared by this search: segment {segment_id:?} is not among the {} segments its \
+                 prescan saw for {:?}; the search was prepared in another view of the index than the one it runs in, \
+                 and would have lost this segment's documents without an error",
+                self.prescan_cache.len(),
+                self.cache_key,
+            )));
         }
         Ok(Box::new(EmptyScorer))
     }

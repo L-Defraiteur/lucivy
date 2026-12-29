@@ -525,10 +525,9 @@ fn collect_search_results(
 
     let mut out = Vec::with_capacity(results.len());
     for r in results {
-        let shard = handle.shard(r.shard_id)
-            .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-        let searcher = shard.reader.searcher();
-        let doc: LucivyDocument = searcher.doc(r.doc_address).map_err(|e| e.to_string())?;
+        // Read in the view the search ran on: a segment number means something there only.
+        let view = handle.view_of(r)?;
+        let doc: LucivyDocument = view.doc(r.doc_address).map_err(|e| e.to_string())?;
         let node_id = extract_node_id(&doc, nid_field);
         out.push(ffi::SearchResult { node_id, score: r.score });
     }
@@ -546,15 +545,14 @@ fn collect_search_results_with_highlights(
 
     let mut out = Vec::with_capacity(results.len());
     for r in results {
-        let shard = handle.shard(r.shard_id)
-            .ok_or_else(|| format!("shard {} not found", r.shard_id))?;
-        let searcher = shard.reader.searcher();
-        let doc: LucivyDocument = searcher.doc(r.doc_address).map_err(|e| e.to_string())?;
+        // Read in the view the search ran on: a segment number means something there only.
+        let view = handle.view_of(r)?;
+        let doc: LucivyDocument = view.doc(r.doc_address).map_err(|e| e.to_string())?;
         let node_id = extract_node_id(&doc, nid_field);
+        let seg_id = handle.segment_id_of(r)?;
 
         let highlights = highlight_sink
             .and_then(|sink| {
-                let seg_id = searcher.segment_reader(r.doc_address.segment_ord).segment_id();
                 let by_field = sink.get(seg_id, r.doc_address.doc_id)?;
                 let entries: Vec<ffi::FieldHighlights> = by_field
                     .into_iter()
