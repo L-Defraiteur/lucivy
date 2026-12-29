@@ -1,13 +1,12 @@
-# Deux témoins à portes du moteur tombent sous deux fils
+# Deux témoins à portes du moteur tombent sous deux fils, après leurs voisins
 
 **Ouvert le 29 décembre 2026**, avec le travail `test doors (failpoints)` de la CI, qui joue les portes sous les fils de la
-machine puis sous `LUCIVY_SCHEDULER_THREADS=2`. Ces deux-là tomberont sous deux fils tant que la cause n'est pas lue ; ils
-ne sont pas cachés.
+machine puis sous `LUCIVY_SCHEDULER_THREADS=2`. Ces deux-là y tombent sous deux fils tant que la cause n'est pas réparée ; ils
+ne sont pas cachés. **Le défaut est d'avant la 4.6.9** (mesuré, ci-dessous).
 
 ## Ce qui se passe
 
-Sous `LUCIVY_SCHEDULER_THREADS=2`, à v4.6.9, deux fois sur deux, `--features failpoints --test failpoints` passe à 44 sur
-46 :
+Sous `LUCIVY_SCHEDULER_THREADS=2`, dans la suite entière `--features failpoints --test failpoints` (`--test-threads=1`) :
 
 - `test_failpoints_a_merge_never_commits_a_commit_that_was_refused` : « the commit fails » — le commit que la porte
   `save_metas` (`1*return`) devait refuser réussit ;
@@ -16,18 +15,27 @@ Sous `LUCIVY_SCHEDULER_THREADS=2`, à v4.6.9, deux fois sur deux, `--features fa
 
 luciole écrit pendant ce temps « `wait("flush_indexer")` blocked 10s », un fil en tâche et l'autre en acteur indexeur.
 
-À v4.6.8, sous deux fils, la même suite ne va pas jusqu'à eux : elle se fige à son dixième témoin
-(`test_failpoints_a_fold_that_panics_releases_its_slot`), le blocage que la 4.6.9 répare.
+## Ce qui est mesuré (29 décembre 2026, sous deux fils)
 
-## Ce qui est supposé, pas prouvé
+| | v4.6.8 | v4.6.9 |
+|---|---|---|
+| la suite entière | se fige à son dixième témoin (`test_failpoints_a_fold_that_panics_releases_its_slot`), deux fois | 44 sur 46, deux fois : ces deux-là |
+| la suite entière sans ce dixième témoin | 33 sur 35, deux fois : **ces deux-là** | (à venir) |
+| chacun seul | passe, deux fois sur deux | passe, trois fois sur trois |
 
-Sous deux fils, l'un tenu par une fusion à sa porte, une autre écriture de `meta.json` (celle qui suit un pli du
-dictionnaire) prendrait le coup unique de la porte avant le commit que le témoin vise. Ce serait un défaut du montage, pas du
-moteur. À prouver par un relevé de chaque appel à `save_metas` (le fil, la pile) entre la pose de la porte et le commit.
+Un relevé de chaque appel à `save_metas` après la pose de la porte (une variante jamais commitée, à v4.6.9) montre que le
+premier appel est le commit même du témoin, sous deux fils comme sous les fils par défaut : rien ne vole le coup de la porte
+quand le témoin tourne seul.
+
+## Ce que cela dit
+
+Les deux témoins dépendent de ce que les témoins d'avant, dans le même processus, laissent en cours (une fusion, un pli,
+l'état des portes) : seuls, ils passent ; après leurs voisins, sous deux fils, ils tombent, à v4.6.8 comme à v4.6.9.
 
 ## Ce qui reste à faire
 
-1. Le relevé, sous deux fils et sous les fils par défaut.
-2. Les deux témoins seuls à v4.6.8 sous deux fils.
-3. L'attente de dix secondes de `flush_indexer`, lue pour elle-même : avec deux fils, est-ce un vrai blocage borné ?
-4. Selon le relevé : réparer le montage (une porte qui ne vise que le commit du témoin), ou le moteur.
+1. Trouver le voisin qui laisse quelque chose en cours : jouer la suite par moitiés, sous deux fils.
+2. Lire l'attente de dix secondes de `flush_indexer` pour elle-même : avec deux fils, un vrai blocage borné, ou l'effet d'un
+   travail laissé par un voisin ?
+3. Réparer le montage (chaque témoin attend que ce qu'il a lancé soit fini, et la porte ne vise que son propre commit), ou
+   le moteur si le voisin révèle un défaut.
