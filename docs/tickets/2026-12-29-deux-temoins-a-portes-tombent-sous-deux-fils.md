@@ -20,7 +20,7 @@ luciole écrit pendant ce temps « `wait("flush_indexer")` blocked 10s », un fi
 | | v4.6.8 | v4.6.9 |
 |---|---|---|
 | la suite entière | se fige à son dixième témoin (`test_failpoints_a_fold_that_panics_releases_its_slot`), deux fois | 44 sur 46, deux fois : ces deux-là |
-| la suite entière sans ce dixième témoin | 33 sur 35, deux fois : **ces deux-là** | (à venir) |
+| la suite entière sans ce dixième témoin | 33 sur 35, deux fois : **ces deux-là** | 43 sur 45, deux fois : **ces deux-là** |
 | chacun seul | passe, deux fois sur deux | passe, trois fois sur trois |
 
 Un relevé de chaque appel à `save_metas` après la pose de la porte (une variante jamais commitée, à v4.6.9) montre que le
