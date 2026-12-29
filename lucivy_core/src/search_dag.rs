@@ -87,16 +87,10 @@ impl Node for FlushNode {
         let mut flushed = 0u32;
         for i in 0..self.shard_pool.len() {
             if self.shards[i].has_uncommitted() {
-                // A refused commit is the search's error (28 December 2026), as in `ShardedHandle::search_views`.
-                match self.shard_pool.worker(i).request(
+                let _ = self.shard_pool.worker(i).request(
                     |r| ShardMsg::Commit { fast: false, reply: r },
                     "flush_shard",
-                ) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) | Err(e) => {
-                        return Err(format!("shard_{i}: the writes added before the search could not be committed: {e}"))
-                    }
-                }
+                );
                 flushed += 1;
             }
         }

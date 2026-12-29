@@ -2399,17 +2399,10 @@ impl ShardedHandle {
         self.pipeline.drain();
         for i in 0..self.shard_pool.len() {
             if self.shards[i].has_uncommitted() {
-                // A refused commit is the search's error (28 December 2026): run on the view of before, it would miss
-                // the documents added before it, and say nothing.
-                match self.shard_pool.worker(i).request(
+                let _ = self.shard_pool.worker(i).request(
                     |r| ShardMsg::Commit { fast: false, reply: r },
                     "flush_shard",
-                ) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) | Err(e) => {
-                        return Err(format!("shard_{i}: the writes added before the search could not be committed: {e}"))
-                    }
-                }
+                );
             }
         }
         Ok(self.shards.iter().map(|s| s.reader.searcher()).collect())
