@@ -14,3 +14,4 @@ le corrige.
 | [2026-11-08-close-sort-sur-l-erreur-sans-arreter-ses-pools](2026-11-08-close-sort-sur-l-erreur-sans-arreter-ses-pools.md) | corrigé, PR #23 |
 | [2026-11-13-le-flou-a-distance-1-perd-des-documents-trouves-a-distance-0](2026-11-13-le-flou-a-distance-1-perd-des-documents-trouves-a-distance-0.md) | corrigé, branche `4.3.5-fusion-garde-les-mots-neufs` |
 | [2026-12-27-un-pli-rate-ne-reprend-qu-au-prochain-commit-qui-apporte-des-textes](2026-12-27-un-pli-rate-ne-reprend-qu-au-prochain-commit-qui-apporte-des-textes.md) | ouvert |
+| [2026-12-29-deux-temoins-a-portes-tombent-sous-deux-fils](2026-12-29-deux-temoins-a-portes-tombent-sous-deux-fils.md) | ouvert, cause à prouver |

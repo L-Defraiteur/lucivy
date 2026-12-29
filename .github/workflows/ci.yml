@@ -155,6 +155,72 @@ jobs:
             echo "lucivy-cpp tests left files in their temp dir:"; ls -la "$TMPDIR"; exit 1
           fi
 
+  # The engine's integration tests (`tests/*.rs`, the test doors excepted): the
+  # matrix above runs `--lib` only (29 December 2026).
+  engine-integration:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
+    runs-on: ubuntu-latest
+    name: ld-lucivy integration tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: engine-integration
+      - name: ld-lucivy integration tests
+        run: |
+          export TMPDIR="$RUNNER_TEMP/engine-tmp" && mkdir -p "$TMPDIR"
+          cargo test --tests --no-fail-fast
+          if [ -n "$(ls -A "$TMPDIR")" ]; then
+            echo "the engine's tests left files in their temp dir:"; ls -la "$TMPDIR"; exit 1
+          fi
+
+  # The scheduler's own tests: clippy only until 4.7.4 (29 December 2026).
+  luciole:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
+    runs-on: ubuntu-latest
+    name: luciole
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: luciole
+      - name: luciole
+        run: cargo test -p luciole --no-fail-fast
+
+  # The test doors (feature `failpoints`) of the engine and of the core, one
+  # test at a time, with the machine's scheduler threads and then with two:
+  # under few threads a wait that keeps its thread freezes everything, and the
+  # core's doors were played by no job until 4.7.4 (29 December 2026; a 4.6.9
+  # went out with two of them red).
+  test-doors:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.texts_only != 'true' }}
+    runs-on: ubuntu-latest
+    name: test doors (failpoints)
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ["default", "2"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-doors
+      - name: the engine's doors, the core's doors
+        timeout-minutes: 60
+        run: |
+          if [ "${{ matrix.threads }}" != "default" ]; then export LUCIVY_SCHEDULER_THREADS=${{ matrix.threads }}; fi
+          export TMPDIR="$RUNNER_TEMP/doors-tmp" && mkdir -p "$TMPDIR"
+          status=0
+          cargo test --features failpoints --test failpoints -- --test-threads=1 || status=$?
+          cargo test -p lucivy-core --features failpoints --test test_failpoints -- --test-threads=1 || status=$?
+          exit $status
+
   # Ground truth on the repository's own source: every count and every span
   # of a fixed panel (strict, relaxed, fuzzy, regex) compared with a byte-level
   # grep. No timing is asserted — shared runners cannot measure that — only
