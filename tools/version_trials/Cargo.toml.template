@@ -1,0 +1,15 @@
+[package]
+name = "essais-lucivy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+lucivy-core = LUCIVY
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+debug = "line-tables-only"
+
+[workspace]
